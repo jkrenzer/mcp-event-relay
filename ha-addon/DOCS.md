@@ -4,33 +4,31 @@ Use a designated amd64 or aarch64 Home Assistant OS test instance. For a local t
 
 ## Safe first start
 
-Leave the default options and host port unchanged. Start the app manually and check Logs for Relay app ready on container loopback. The app denies MCP requests, publishes no host port, and leaves AuthPlane, reverse-proxy routes, and the tunnel off. The repository image includes Relay, optional AuthPlane and the HA WebSocket transport. The tunnel client is available in the separately built private image.
-
-For a local bearer test, provide a synthetic private /data/relay-bearer file through a guest-approved private file path and select Bearer authentication. Private runtime files are independent of the Supervisor options and must be readable by the app process. The optional direct MCP edge additionally requires an exact HTTPS resource URL, including its path. Keep the port mapping disabled unless testing a separately restricted HTTPS reverse proxy. The app does not expose a producer or callback as part of this test.
+Leave the default options and host port unchanged. Start the app manually and check Logs for Relay app ready on container loopback. The app denies MCP requests, publishes no host port, and leaves AuthPlane, reverse-proxy routes, and the tunnel off. The App includes AuthPlane, the HA WebSocket transport, and the Secure MCP Tunnel client. Each service starts only when enabled. The first build of this update fetches the pinned tunnel runtime for the App architecture. The optional direct MCP edge additionally requires an exact HTTPS resource URL, including its path. Keep port mappings disabled unless using a separately restricted proxy.
 
 ## Configuration and troubleshooting
 
 The Configuration tab describes each setting. Supervisor validates basic option shape when saving. The app checks canonical URLs, combinations of options, and runtime prerequisites at startup. Configuration changes require an app restart. Use private files where practical and keep credentials out of app logs.
 
-If the tunnel binary is missing, leave the tunnel off or use the private full image. For a configuration or startup error, first restore the safe defaults. Confirm you are using amd64 or aarch64 and that Supervisor provided a readable /data/options.json. The entrypoint reads Supervisor's root-owned options file at startup, then drops to the unprivileged Relay user before opening any listener. Keep private runtime files readable only by the intended runtime account.
+For a configuration or startup error, first restore the safe defaults. Confirm you are using amd64 or aarch64 and that Supervisor provided a readable /data/options.json. The entrypoint reads Supervisor's root-owned options file at startup, then drops to the unprivileged Relay user before opening any listener. Keep private runtime files readable only by the intended runtime account.
 
 ## Stop and uninstall
 
 Use Stop and then Uninstall on the Event Relay app page in the disposable test guest. Confirm the app is absent from the installed list. If you imported a local copy, remove only that copy after confirming its guest path. If testing a repository URL, remove that repository only if it was added for this test alone.
 
-See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for private full-image staging, exact runtime files, NGINX Proxy Manager and nginx routing, licensing and release gates, and prior local test evidence.
+See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for exact runtime files, NGINX Proxy Manager and nginx routing, licensing and release gates, and prior local test evidence.
 
 ## HA event source preview
 
-Enable HA event subscriptions and supply up to 16 exact event names or a nonempty prefix ending in *. An empty list opens no connection. Prefix entries share a catch-all HA subscription and Relay filters locally. Use exact entries when practical to limit traffic at the source.
+Configure the HA source under **Event input modules**. The App supports one Home Assistant input. Set its name, owner, and up to 16 exact event names or a nonempty prefix ending in `*`. An empty list opens no connection. Keep **enabled** false until OAuth discovery and the callback are approved. Prefer exact names to limit upstream traffic.
 
-Active delivery requires OAuth or scoped Bearer mode, the approved HA WebSocket URL and the exact HTTPS callback URL. Enter both URLs in the app options, or leave both blank to load the existing private ha-source.json file under /data using the websocket and callback keys. Keep the approved HA runtime token in /data/ha-source-token. The app scopes the legacy ha source to the configured owner. This path is under local test. Ask for approval before enabling it against a real HA instance or callback.
+Leave `websocket_url` blank to use `ws://homeassistant:8123/api/websocket` over the private Supervisor network. This default uses plaintext only on that internal network. An override must use verified `wss://`. [Supervisor internal DNS](https://contributors.home-assistant.io/apps/guides/communication/#the-internal-network) Use the source entry's `token` or `token_file` and set the exact approved HTTPS `callback_url` before enabling. The old top-level HA source fields are superseded. Before upgrading a configured legacy source, copy its settings into one `inputs` entry (use name `ha` to retain existing scope).
 
 ## Credentials and migration
 
 The app configuration offers masked fields for the Relay bearer, HA access token, AuthPlane admin key and session secret, AuthPlane introspection client ID and secret, and OpenAI tunnel runtime key. A nonempty option takes precedence over its corresponding private file. The file names are relay-bearer, ha-source-token, authplane-admin-key, authplane-session-secret, introspection-client-id, introspection-client-secret and tunnel-runtime-key under /data. The Supervisor stores UI options in /data/options.json. Treat both the file and app backups as confidential.
 
-When AuthPlane is enabled and no value or legacy file is supplied, the app generates its admin key and session secret once at startup. They are in /data/authplane-private/authplane-admin-key and /data/authplane-private/authplane-session-secret with mode 0600. A new AuthPlane instance also stores its SQLite database and signing key in /data/authplane-private. Existing /data/authplane.sqlite and /data/authplane-signing.pem retain their legacy location. The reviewed /data/authplane.yaml and provisioned introspection identity are still required where applicable. The HA token and OpenAI scoped key come from their issuing services.
+When AuthPlane is enabled and no value or legacy file is supplied, the app generates its admin key and session secret once at startup. They are in /data/authplane-private/authplane-admin-key and /data/authplane-private/authplane-session-secret with mode 0600. A new AuthPlane instance also stores its SQLite database and signing key directory in /data/authplane-private. Existing /data/authplane.sqlite and /data/authplane-signing.pem retain their legacy location. The reviewed /data/authplane.yaml and provisioned introspection identity are still required where applicable. The HA token and OpenAI scoped key come from their issuing services.
 
 Home Assistant includes the private /data directory in app backups. Restore that app's data when migrating. For a manual migration, stop the app and copy its private directory, any legacy AuthPlane state and the runtime credential files. Preserve file ownership and mode, and transfer through an authorized private path. Credentials set in the UI are restored with the app data or must be entered again if migrating without its options. [Home Assistant app data and backups](https://contributors.home-assistant.io/apps/reference/environment/)
 
@@ -82,15 +80,19 @@ edge_oauth: false
 edge_mcp: false
 resource: https://relay.example.invalid/mcp
 issuer: https://auth.example.invalid
-oauth_grants:
-  - subject: registered-test-subject
+oauth_users:
+  - name: test-operator
+    email: tester@example.invalid
+    enabled: false
+    password_file: test-operator-password
+    # Inline alternative (replace password_file): password: "replace-with-a-private-password"
     sources: [ha-test]
     events: [relay.source.v1]
 inputs:
   - name: ha-test
     kind: homeassistant-event
     enabled: false
-    owner: registered-test-subject
+    owner: test-operator
     websocket_url: wss://ha.example.invalid/api/websocket
     callback_url: https://callback.example.invalid/events
     allowed_events: [relay_test]
@@ -105,15 +107,19 @@ credentials:
     # Inline alternative (replace file): value: "replace-with-a-private-introspection-secret"
 ```
 
-Provide the reviewed AuthPlane server settings at `/data/authplane.yaml`. Provision the test user and clients via the private AuthPlane admin interface or supported admin CLI/API. The App YAML grants permissions to an existing subject. Use the actual signed token's `sub` as both the grant subject and the HA input owner. Register the exact canonical MCP resource URL, including its path, with scope `relay:events`. Relay checks the exact issuer and the full signed singleton audience against these settings and also requires active introspection. Bind the separate confidential introspection client to that resource using its actual client ID. [AuthPlane admin tools](https://docs.authplane.ai/reference/metrics-and-cli/) · [Runtime client binding](https://docs.authplane.ai/guides/runtime-client-binding/)
+Provide the reviewed AuthPlane server settings at `/data/authplane.yaml`. The App provisions enabled `oauth_users` as ordinary AuthPlane accounts at startup and maps each stable YAML name to the issuer subject. Use this name for the HA input owner. Use a private password file where practical, and restart after changing its contents. An unchanged password keeps the same subject. AuthPlane v0.2.4 cannot update a password in place, so rotation disables the old account, revokes its tokens, and issues a new subject for the same YAML name. Sign in again after rotating. Disable or remove a YAML entry to disable its managed account and revoke its tokens. Accounts created independently remain under `oauth_grants` and must use their exact issuer subject. Back up the App's AuthPlane database and `managed-users.json` together. Register the exact canonical MCP resource URL, including its path, with scope `relay:events`. Relay checks the exact issuer and the full signed singleton audience against these settings and also requires active introspection. Bind the separate confidential introspection client to that resource using its actual client ID. [AuthPlane admin tools](https://docs.authplane.ai/reference/metrics-and-cli/) · [Runtime client binding](https://docs.authplane.ai/guides/runtime-client-binding/)
 
 Use the exact OAuth redirect URI shown for the ChatGPT connection when registering its OAuth client. The authorization-code flow uses S256 PKCE. The browser user signs in at the issuer. ChatGPT must be able to discover the protected resource and reach the issuer's required HTTPS endpoints for the selected connection. Keep AuthPlane administration and introspection private. [OpenAI OAuth setup](https://developers.openai.com/plugins/build/auth) · [Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+
+### Optional private AuthPlane administration
+
+Leave `authplane_admin_ui: false` for routine YAML provisioning. AuthPlane v0.2.4 serves its API and UI on the same socket, so the default confines both to container loopback. The App's user sync uses that private API. Enable the switch explicitly to reach `/admin/ui/` on app-network port **9001**, for example through a separate trusted private HTTPS reverse proxy using the App's Supervisor DNS name. The UI needs the AuthPlane admin API key and calls the same port's authenticated `/admin/` API. Keep the host port mapping disabled when using a proxy on the app network. Do not route administration through the publicly reachable OAuth proxy on port 8766. Disable the switch and restart when administration is complete.
 
 ### What goes where
 
 | Source or private App file | Event Relay App YAML | ChatGPT web Add custom MCP server |
 | --- | --- | --- |
-| Approved direct MCP endpoint or dedicated test tunnel | Exact HTTPS `resource` including path for OAuth or direct MCP. For tunnel mode configure `tunnel_id` and use the separately built private image. | **Connection** → **Server URL** or **Tunnel**, where available. |
+| Approved direct MCP endpoint or dedicated test tunnel | Exact HTTPS `resource` including path for OAuth or direct MCP. For tunnel mode configure `tunnel_id` and supply the scoped runtime key. | **Connection** → **Server URL** or **Tunnel**, where available. |
 | Operator-generated `/data/test-operator-bearer` | `bearer_grants[].token_file` or `token` | No verified fixed upstream Bearer field in the standard dialog. Use a separately supported private path or a test MCP client. |
 | AuthPlane issuer and registered OAuth client for ChatGPT | `issuer`, `resource`, and the user's actual `oauth_grants[].subject` | **Authentication** → **OAuth**. Supply the ChatGPT OAuth client's **Client ID** and **Client Secret** if the UI prompts for preregistered confidential client credentials. |
 | AuthPlane browser user login | Grant the issuer subject only. | Sign in on the issuer's page when redirected. |

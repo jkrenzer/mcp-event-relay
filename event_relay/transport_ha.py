@@ -7,6 +7,9 @@ from .core import MAX_BODY
 from .source_ha import HAEventSubscription
 
 
+SUPERVISOR_HA_WS = "ws://homeassistant:8123/api/websocket"
+
+
 def verified_tls(context=None):
     context = ssl.create_default_context() if context is None else context
     if (not isinstance(context, ssl.SSLContext) or context.verify_mode != ssl.CERT_REQUIRED
@@ -44,12 +47,12 @@ class _WebSocketPort:
 
 def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None, closed_error=None,
                          allowlist=None):
-    """Use one explicitly approved WSS endpoint and no environment proxy."""
+    """Use Supervisor DNS or one explicitly approved WSS endpoint."""
     if (type(approved_url) is not str or len(approved_url) > 512 or not approved_url.isascii()
             or any(ord(char) < 33 or char == "\\" for char in approved_url)):
         raise ValueError("invalid approved HA endpoint")
     url = urlsplit(approved_url)
-    if (url.scheme != "wss" or not url.hostname or url.path != "/api/websocket"
+    if (url.scheme != "wss" and approved_url != SUPERVISOR_HA_WS or not url.hostname or url.path != "/api/websocket"
             or url.username is not None or url.query or url.fragment):
         raise ValueError("approved HA WebSocket endpoint required")
     if url.port is not None and not 1 <= url.port <= 65535:
@@ -59,13 +62,13 @@ def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None,
         raise ValueError("invalid HA runtime token")
     if allowlist is not None and not allowlist.subscriptions():
         return None
-    tls = verified_tls(tls_context)
+    tls = {"ssl": verified_tls(tls_context)} if url.scheme == "wss" else {}
     if connect is None:
         from websockets.exceptions import ConnectionClosed
         from websockets.sync.client import connect
 
         closed_error = ConnectionClosed
-    port = _WebSocketPort(connect(approved_url, ssl=tls, proxy=None, compression=None,
+    port = _WebSocketPort(connect(approved_url, **tls, proxy=None, compression=None,
                                  open_timeout=2, close_timeout=1, max_size=MAX_BODY,
                                  max_queue=4), closed_error or EOFError)
     return HAEventSubscription(port, token, allowlist=allowlist)

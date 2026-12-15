@@ -1,6 +1,7 @@
 """Local Docker smoke for the app entrypoint. Uses only synthetic data."""
 from contextlib import contextmanager, closing
 from http.client import HTTPConnection
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import secrets
 import subprocess
 import sys
 import time
+from urllib.parse import urlencode
 
 DATA = Path("/data")
 RELAY = 8765
@@ -57,7 +59,7 @@ def main():
     assert set(os.listdir("/sys/class/net")) == {"lo"}
     assert subprocess.run(["/opt/authplane/authserver", "version"], check=True,
                           capture_output=True).stdout.find(b"0.2.4") >= 0
-    assert Path("/usr/local/bin/tunnel-client").is_file() == ("--repository" not in sys.argv)
+    assert Path("/usr/local/bin/tunnel-client").is_file()
     with app({}) as child:
         assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
         for port in (EDGE, 9000, 9001, 8080):
@@ -82,7 +84,8 @@ def main():
                 break
             time.sleep(0.15)
         assert status == 200 and json.loads(body)["issuer"] == ISSUER
-        assert request(EDGE, "/.well-known/jwks.json", headers={"Host": "issuer.relay.internal"})[0] == 200
+        status, jwks = request(EDGE, "/.well-known/jwks.json", headers={"Host": "issuer.relay.internal"})
+        assert status == 200
         for hidden in ("/admin", "/admin/ui/", "/ready", "/oauth/introspect", "/oauth/register"):
             assert request(EDGE, hidden, headers={"Host": "issuer.relay.internal"})[0] == 404
         assert request(EDGE, path, headers={"Host": "unknown.relay.internal"})[0] == 404
@@ -103,6 +106,63 @@ def main():
     assert [path.read_bytes() for path in files] == first
     print("PASS opt-in AuthPlane metadata/JWKS, authenticated MCP and generated secrets retained on restart",
           flush=True)
+    from cryptography.hazmat.primitives import serialization
+    from jwt.algorithms import RSAAlgorithm
+    public = RSAAlgorithm.from_jwk(json.loads(jwks)["keys"][0])
+    (DATA / "issuer-public.pem").write_bytes(public.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    account = {"name": "local-tester", "email": "tester@relay.internal", "enabled": True,
+               "password": secrets.token_hex(18), "sources": ["ha"], "events": ["relay.source.v1"]}
+    oauth = config | {"auth_mode": "oauth", "oauth_users": [account],
+                      "introspection_client_id": "fixture-client",
+                      "introspection_client_secret": secrets.token_hex(32)}
+    admin_headers = {"Authorization": "Bearer " + first[0].decode().strip()}
+    def accounts():
+        status, body = request(9001, "/admin/users", headers=admin_headers)
+        assert status == 200
+        return json.loads(body)
+    def login(password):
+        class Form(HTMLParser):
+            fields = {}
+            def handle_starttag(self, tag, attrs):
+                field = dict(attrs)
+                if tag == "input" and field.get("type") == "hidden" and "name" in field:
+                    self.fields[field["name"]] = field.get("value", "")
+        with closing(HTTPConnection("127.0.0.1", EDGE, timeout=3)) as conn:
+            headers = {"Host": "issuer.relay.internal"}
+            conn.request("GET", "/login", headers=headers)
+            response = conn.getresponse()
+            assert response.status == 200
+            form = Form()
+            form.feed(response.read().decode())
+            cookies = "; ".join(value.split(";", 1)[0] for name, value in response.getheaders()
+                                if name.lower() == "set-cookie")
+            fields = form.fields | {"email": account["email"], "password": password}
+            conn.request("POST", "/login", urlencode(fields), headers | {
+                "Origin": ISSUER, "Referer": ISSUER + "/login", "Cookie": cookies,
+                "Content-Type": "application/x-www-form-urlencoded"})
+            response = conn.getresponse()
+            response.read()
+            return response.status
+    for _ in range(2):
+        with app(oauth) as child:
+            assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+            users = accounts()
+            assert len(users) == 1 and users[0]["email"] == account["email"]
+            assert login(account["password"]) == 303
+    old_subject = users[0]["id"]
+    rotated = account | {"password": secrets.token_hex(18)}
+    with app(oauth | {"oauth_users": [rotated], "authplane_admin_ui": True}) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+        users = accounts()
+        by_id = {user["id"]: user for user in users}
+        assert len(users) == 2 and by_id[old_subject]["status"] == "disabled"
+        assert login(rotated["password"]) == 303 and login(account["password"]) == 422
+    with app(oauth | {"oauth_users": [rotated | {"enabled": False}]}) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+        assert all(user["status"] == "disabled" for user in accounts())
+        assert login(rotated["password"]) == 422
+    print("PASS YAML user provisioning, stable restart, password rotation and disabled login", flush=True)
     inline_token = secrets.token_hex(32)
     grants = [
         {"owner": "ha-owner", "token_file": "relay-bearer", "sources": ["ha"],

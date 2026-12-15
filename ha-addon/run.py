@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 from urllib.parse import quote_plus, urlencode
 
+from authplane_users import sync_users
 from edge import start_edge
 from event_relay.core import NAME, Rejected, load_object, unique_object
 from event_relay.oauth import OAuthResource
@@ -22,7 +23,7 @@ from event_relay.signed_oauth import AuthPlaneTokenVerifier
 from event_relay.scoped_bearer import EVENT_NAMES, ScopedBearer, grant_set
 from event_relay.source_ha import HAEventAllowlist, HomeAssistantSource
 from event_relay.sources import Feed, SourceRegistry
-from event_relay.transport_ha import open_ha_subscription
+from event_relay.transport_ha import SUPERVISOR_HA_WS, open_ha_subscription
 
 DATA = Path("/data")
 RELAY_PORT = 8765
@@ -85,7 +86,7 @@ def credential_bytes(entry, inline, reference, maximum):
 
 
 def structured_settings(config):
-    for group in ("credentials", "bearer_grants", "oauth_grants", "inputs"):
+    for group in ("credentials", "bearer_grants", "oauth_grants", "oauth_users", "inputs"):
         if len(config[group]) > 16 or any(type(entry) is not dict for entry in config[group]):
             raise ValueError("invalid or oversized structured app settings")
     names = set()
@@ -115,6 +116,23 @@ def structured_settings(config):
         config[key] for key in ("bearer_sources", "bearer_events", "relay_bearer")
     )):
         raise ValueError("choose structured or legacy bearer grants")
+    names = set()
+    emails = set()
+    for entry in config["oauth_users"]:
+        name, email = entry.get("name"), entry.get("email")
+        if (entry.keys() - {"name", "email", "enabled", "password", "password_file", "sources", "events"}
+                or type(name) is not str or not NAME.fullmatch(name) or name in names
+                or type(email) is not str or not re.fullmatch(r"[a-z0-9._+%-]{1,64}@[a-z0-9.-]{1,180}\.[a-z]{2,24}", email)
+                or email.endswith("@retired.invalid")
+                or email in emails or type(entry.get("enabled")) is not bool):
+            raise ValueError("invalid or duplicate managed OAuth user")
+        if entry["enabled"] or "password" in entry or "password_file" in entry:
+            selected_credential(entry, "password", "password_file")
+        grant_set(entry.get("sources"), kind="source")
+        if not grant_set(entry.get("events"), kind="event") <= EVENT_NAMES:
+            raise ValueError("unknown MCP event in managed OAuth grant")
+        names.add(name)
+        emails.add(email)
     inputs = config["inputs"]
     if inputs:
         if len(inputs) != 1 or any(config[key] for key in (
@@ -135,8 +153,8 @@ def structured_settings(config):
         allowed = HAEventAllowlist(entry.get("allowed_events", []))
         if entry.get("token") or entry.get("token_file") or entry["enabled"] and allowed.subscriptions():
             selected_credential(entry, "token", "token_file")
-        if entry["enabled"] and allowed.subscriptions() and not (entry.get("websocket_url") and entry.get("callback_url")):
-            raise ValueError("enabled structured HA input needs both endpoint URLs")
+        if entry["enabled"] and allowed.subscriptions() and not entry.get("callback_url"):
+            raise ValueError("enabled structured HA input needs an approved callback URL")
         config.update(owner=entry["owner"], ha_events_enabled=entry["enabled"],
                       ha_allowed_events=entry.get("allowed_events", []),
                       ha_websocket_url=entry.get("websocket_url", ""), ha_callback_url=entry.get("callback_url", ""))
@@ -162,11 +180,11 @@ def secret(config, name, *, minimum=32, maximum=256, generate=False):
 
 def options():
     data = json.loads(read_bounded(DATA / "options.json", LIMIT), object_pairs_hook=unique_object)
-    modes = {"auth_mode": "disabled", "authplane": False, "tunnel": False,
+    modes = {"auth_mode": "disabled", "authplane": False, "authplane_admin_ui": False, "tunnel": False,
              "edge_oauth": False, "edge_mcp": False, "resource": "", "issuer": "",
              "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": [],
              "ha_websocket_url": "", "ha_callback_url": "", "bearer_sources": [], "bearer_events": [],
-             "credentials": [], "bearer_grants": [], "oauth_grants": [], "inputs": []}
+             "credentials": [], "bearer_grants": [], "oauth_grants": [], "oauth_users": [], "inputs": []}
     modes.update(dict.fromkeys(CREDENTIALS.values(), ""))
     if type(data) is not dict or data.keys() - modes.keys():
         raise ValueError("unknown app option")
@@ -178,9 +196,11 @@ def options():
     mode = config["auth_mode"]
     if mode not in ("disabled", "bearer", "scoped_bearer", "oauth"):
         raise ValueError("unknown app authentication mode")
-    if ((config["edge_oauth"] or mode == "oauth") and not config["authplane"]
+    if ((config["edge_oauth"] or config["authplane_admin_ui"] or mode == "oauth") and not config["authplane"]
             or (config["edge_mcp"] or config["tunnel"]) and mode == "disabled"):
         raise ValueError("opt-in requires a configured authentication mode and provider where applicable")
+    if config["oauth_users"] and mode != "oauth":
+        raise ValueError("managed OAuth users require OAuth mode")
     if config["resource"] or mode == "oauth" or config["edge_mcp"]:
         resource = reviewed_url(config["resource"])
         if resource.path in ("", "/"):
@@ -189,7 +209,7 @@ def options():
         issuer = reviewed_url(config["issuer"])
         if issuer.path:
             raise ValueError("this AuthPlane app requires an HTTPS origin issuer")
-    if (config["owner"] or mode == "oauth" and not config["oauth_grants"]) and (
+    if (config["owner"] or mode == "oauth" and not (config["oauth_grants"] or config["oauth_users"])) and (
         not NAME.fullmatch(config["owner"]) or config["owner"] == "synthetic"
     ):
         raise ValueError("use the explicit registered OAuth subject")
@@ -205,8 +225,8 @@ def options():
     if mode == "scoped_bearer" and (config["bearer_sources"] or config["bearer_events"] or config["relay_bearer"]):
         if not (config["owner"] and config["bearer_sources"] and config["bearer_events"]):
             raise ValueError("scoped bearer settings require owner, sources and events")
-    if bool(config["ha_websocket_url"]) != bool(config["ha_callback_url"]):
-        raise ValueError("configure both HA event URLs or leave both empty")
+    if config["ha_websocket_url"] and not config["ha_callback_url"]:
+        raise ValueError("an explicit HA WebSocket URL requires an approved callback")
     return config
 
 
@@ -284,7 +304,7 @@ def run():
     for option, binary in (("authplane", "/opt/authplane/authserver"),
                            ("tunnel", "/usr/local/bin/tunnel-client")):
         if config[option] and not Path(binary).is_file():
-            raise SystemExit(f"{option} requires the optional local full build")
+            raise SystemExit(f"{option} runtime is missing from the App image")
     mode = config["auth_mode"]
     allowed = HAEventAllowlist(config["ha_allowed_events"])
     ha_active = config["ha_events_enabled"] and bool(allowed.subscriptions())
@@ -292,39 +312,6 @@ def run():
     source_name = input_config["name"] if input_config else "ha"
     oauth = None
     bearer = None
-    if mode == "oauth":
-        parsed = reviewed_url(config["resource"])
-        oauth_type = TunnelOnlyOAuth if config["tunnel"] and not config["edge_mcp"] else OAuthResource
-        grants = config["oauth_grants"]
-        owners = ({grant["subject"]: grant["sources"] for grant in grants} if grants else
-                  {config["owner"]: {"fixture", source_name} if ha_active else {"fixture"}})
-        event_grants = {grant["subject"]: grant["events"] for grant in grants}
-        oauth = oauth_type(
-            resource=config["resource"], issuer=config["issuer"],
-            metadata_url="https://" + parsed.netloc + METADATA + parsed.path.rstrip("/"),
-            owners=owners, event_grants=event_grants,
-            introspect=local_introspection(secret(config, "introspection-client-id", minimum=8).decode("ascii"),
-                                           secret(config, "introspection-client-secret").decode("ascii")),
-            verify_token=AuthPlaneTokenVerifier(read_bounded(DATA / "issuer-public.pem", 4096)),
-        )
-    elif mode == "scoped_bearer":
-        if config["bearer_grants"]:
-            grants = [{key: entry[key] for key in ("owner", "sources", "events")} | {
-                "token": credential_bytes(entry, "token", "token_file", 256).decode("ascii"),
-            } for entry in config["bearer_grants"]]
-        elif config["bearer_sources"]:
-            grants = [{"owner": config["owner"], "token": secret(config, "relay-bearer").decode("ascii"),
-                       "sources": config["bearer_sources"], "events": config["bearer_events"]}]
-        else:
-            grants = json.loads(read_bounded(DATA / "bearer-grants.json", LIMIT), object_pairs_hook=unique_object)
-        oauth = ScopedBearer(grants)
-
-    else:
-        bearer = secret(config, "relay-bearer") if mode == "bearer" else secrets.token_hex(32).encode()
-
-    if ha_active and not oauth.allows(config["owner"], "relay.source.v1", source_name):
-        raise ValueError("the HA input requires a matching owner, source and event grant")
-
     def stop(_signal, _frame):
         raise SystemExit(0)
 
@@ -332,6 +319,9 @@ def run():
     signal.signal(signal.SIGINT, stop)
     with ExitStack() as cleanup:
         children = []
+        managed = {}
+        subjects = {}
+        blocked = set()
         if config["authplane"]:
             provider_config = DATA / "authplane.yaml"
             if not provider_config.is_file():
@@ -344,7 +334,9 @@ def run():
                                     ("authplane.sqlite", "authplane-signing.pem")) else private
             env = {
                 "PATH": os.defpath, "HOME": str(DATA), "AUTHPLANE_SERVER_ISSUER": config["issuer"],
-                "AUTHPLANE_SERVER_ADDRESS": "127.0.0.1:9000", "AUTHPLANE_ADMIN_ADDRESS": "127.0.0.1:9001",
+                "AUTHPLANE_SERVER_ADDRESS": "127.0.0.1:9000",
+                "AUTHPLANE_ADMIN_ADDRESS": ("0.0.0.0:9001" if config["authplane_admin_ui"] else "127.0.0.1:9001"),
+                "AUTHPLANE_ADMIN_ENABLED": "true",
                 "AUTHPLANE_ADMIN_API_KEY": secret(config, "authplane-admin-key", generate=True).decode("ascii"),
                 "AUTHPLANE_SESSION_SECRET": secret(config, "authplane-session-secret", generate=True).decode("ascii"),
                 "AUTHPLANE_SESSION_SECURE": "true", "AUTHPLANE_STORAGE_DRIVER": "sqlite",
@@ -359,14 +351,62 @@ def run():
                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             children.append(provider)
             cleanup.callback(terminate, provider)
+            for entry in config["oauth_users"]:
+                password = b""
+                if entry["enabled"]:
+                    if entry.get("password"):
+                        password = entry["password"].encode("utf-8")
+                    else:
+                        password = credential_bytes(entry, "password", "password_file", 72)
+                        password.decode("utf-8")
+                    if not 12 <= len(password) <= 72 or any(byte < 32 for byte in password):
+                        raise ValueError("managed OAuth password must be 12 to 72 UTF-8 bytes")
+                managed[entry["name"]] = entry | {"password": password}
+            subjects, blocked = sync_users(private / "managed-users.json", managed,
+                                           env["AUTHPLANE_ADMIN_API_KEY"])
+        if mode == "oauth":
+            parsed = reviewed_url(config["resource"])
+            oauth_type = TunnelOnlyOAuth if config["tunnel"] and not config["edge_mcp"] else OAuthResource
+            grants = list(config["oauth_grants"])
+            if any(grant["subject"] in (set(subjects.values()) | blocked) for grant in grants):
+                raise ValueError("managed OAuth subjects must use their YAML user grants")
+            grants.extend({"subject": subjects[name], "sources": entry["sources"], "events": entry["events"]}
+                          for name, entry in managed.items() if name in subjects)
+            if input_config and config["owner"] in subjects:
+                config["owner"] = subjects[config["owner"]]
+            owners = ({grant["subject"]: grant["sources"] for grant in grants} if grants or managed or blocked else
+                      {config["owner"]: {"fixture", source_name} if ha_active else {"fixture"}})
+            event_grants = {grant["subject"]: grant["events"] for grant in grants}
+            oauth = oauth_type(
+                resource=config["resource"], issuer=config["issuer"],
+                metadata_url="https://" + parsed.netloc + METADATA + parsed.path.rstrip("/"),
+                owners=owners, event_grants=event_grants,
+                introspect=local_introspection(secret(config, "introspection-client-id", minimum=8).decode("ascii"),
+                                               secret(config, "introspection-client-secret").decode("ascii")),
+                verify_token=AuthPlaneTokenVerifier(read_bounded(DATA / "issuer-public.pem", 4096)),
+            )
+        elif mode == "scoped_bearer":
+            if config["bearer_grants"]:
+                grants = [{key: entry[key] for key in ("owner", "sources", "events")} | {
+                    "token": credential_bytes(entry, "token", "token_file", 256).decode("ascii"),
+                } for entry in config["bearer_grants"]]
+            elif config["bearer_sources"]:
+                grants = [{"owner": config["owner"], "token": secret(config, "relay-bearer").decode("ascii"),
+                           "sources": config["bearer_sources"], "events": config["bearer_events"]}]
+            else:
+                grants = json.loads(read_bounded(DATA / "bearer-grants.json", LIMIT), object_pairs_hook=unique_object)
+            oauth = ScopedBearer(grants)
+
+        else:
+            bearer = secret(config, "relay-bearer") if mode == "bearer" else secrets.token_hex(32).encode()
+
+        if ha_active and not oauth.allows(config["owner"], "relay.source.v1", source_name):
+            raise ValueError("the HA input requires a matching owner, source and event grant")
+
         feed = bind_source = approved_callback = accept = None
         if ha_active:
-            try:
-                import websockets.sync.client
-            except ImportError:
-                raise SystemExit("HA events require the optional websockets dependency") from None
             settings = {"websocket": config["ha_websocket_url"], "callback": config["ha_callback_url"]}
-            if not any(settings.values()):
+            if not settings["callback"] and not input_config:
                 settings = json.loads(read_bounded(DATA / "ha-source.json", LIMIT), object_pairs_hook=unique_object)
             if type(settings) is not dict or set(settings) != {"websocket", "callback"}:
                 raise ValueError("expected approved HA WebSocket and callback URLs")
@@ -377,7 +417,7 @@ def run():
             registry = SourceRegistry()
             cleanup.callback(registry.close)
             registry.register(owner, source_name, HomeAssistantSource(allowlist=allowed))
-            feed = Feed(lambda: open_ha_subscription(settings["websocket"], token, allowlist=allowed))
+            feed = Feed(lambda: open_ha_subscription(settings["websocket"] or SUPERVISOR_HA_WS, token, allowlist=allowed))
             cleanup.callback(feed.close)
 
             def bind_source(endpoint):

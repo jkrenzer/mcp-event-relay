@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.1.5"
+version: "0.1.6"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -10,11 +10,14 @@ host_network: false
 ingress: false
 ports:
   8766/tcp: null
+  9001/tcp: null
 ports_description:
+  9001/tcp: Optional private AuthPlane administration
   8766/tcp: Optional Relay edge for a separately configured HTTPS reverse proxy
 options:
   auth_mode: disabled
   authplane: false
+  authplane_admin_ui: false
   tunnel: false
   edge_oauth: false
   edge_mcp: false
@@ -22,12 +25,7 @@ options:
   issuer: ""
   owner: ""
   tunnel_id: ""
-  ha_events_enabled: false
-  ha_allowed_events: []
-  ha_websocket_url: ''
-  ha_callback_url: ''
   relay_bearer: ''
-  ha_source_token: ''
   introspection_client_id: ''
   introspection_client_secret: ''
   authplane_admin_key: ''
@@ -38,10 +36,12 @@ options:
   credentials: []
   bearer_grants: []
   oauth_grants: []
+  oauth_users: []
   inputs: []
 schema:
   auth_mode: list(disabled|bearer|scoped_bearer|oauth)
   authplane: bool
+  authplane_admin_ui: bool
   tunnel: bool
   edge_oauth: bool
   edge_mcp: bool
@@ -50,13 +50,7 @@ schema:
   owner: 'match(^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})?$)'
   tunnel_id: 'match(^(?:tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32})?$)'
 
-  ha_events_enabled: bool
-  ha_allowed_events: [str]
-
-  ha_websocket_url: 'match(^(?:wss://[A-Za-z0-9.:-]+/api/websocket)?$)'
-  ha_callback_url: 'match(^(?:https://[A-Za-z0-9.-]+/[^ ]*)?$)'
   relay_bearer: password?
-  ha_source_token: password?
   introspection_client_id: password?
   introspection_client_secret: password?
   authplane_admin_key: password?
@@ -76,6 +70,14 @@ schema:
       events: [str]
   oauth_grants:
     - subject: str
+      sources: [str]
+      events: [str]
+  oauth_users:
+    - name: str
+      email: str
+      enabled: bool
+      password: password?
+      password_file: str?
       sources: [str]
       events: [str]
   inputs:

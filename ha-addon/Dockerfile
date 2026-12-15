@@ -7,9 +7,10 @@ RUN python /tmp/relay-dependencies/install-authplane.py "$TARGETARCH" \
     && python -m pip --isolated --disable-pip-version-check --no-cache-dir install \
         --index-url https://pypi.org/simple --only-binary=:all: --require-hashes --target /opt/jose \
         -r "/tmp/relay-dependencies/$TARGETARCH.lock" -r /tmp/relay-dependencies/websockets.lock
+RUN python /tmp/relay-dependencies/install-tunnel.py "$TARGETARCH"
 WORKDIR /relay
 COPY relay-src ./event_relay
-COPY run.py edge.py /relay/
+COPY run.py edge.py authplane_users.py /relay/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/jose
 USER root
 ENTRYPOINT ["python", "/relay/run.py"]

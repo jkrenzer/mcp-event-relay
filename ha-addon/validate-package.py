@@ -26,7 +26,7 @@ def validate_manifest():
     assert data["arch"] == ["amd64", "aarch64"]
     assert data["startup"] == "application" and data["boot"] == "manual"
     assert data["host_network"] is False and data["ingress"] is False
-    assert data["ports"] == {"8766/tcp": None}
+    assert data["ports"] == {"8766/tcp": None, "9001/tcp": None}
     assert set(data["ports"]) == set(data["ports_description"])
     assert not set(data) & {"privileged", "full_access", "map", "host_pid", "docker_api",
                             "hassio_api", "homeassistant_api", "devices"}
@@ -56,7 +56,7 @@ def validate_manifest():
                for item in labels["configuration"].values())
     with TemporaryDirectory() as work, patch.object(run, "DATA", Path(work)):
         (Path(work) / "options.json").write_text(json.dumps(options), encoding="utf-8")
-        assert run.options() == options
+        assert all(run.options()[key] == value for key, value in options.items())
         private = Path(work) / "authplane-private"
         private.mkdir()
         (Path(work) / "relay-bearer").write_bytes(b"f" * 32)
@@ -69,12 +69,11 @@ def validate_manifest():
             generate.assert_called_once_with("authplane-admin-key")
         enabled_empty = options | {"ha_events_enabled": True}
         run.DATA.joinpath("options.json").write_text(json.dumps(enabled_empty), encoding="utf-8")
-        assert run.options() == enabled_empty
+        assert run.options()["ha_events_enabled"]
         grant = {"owner": "fixture-user", "token_file": "relay-bearer",
                  "sources": ["fixture-ha"], "events": ["relay.source.v1"]}
         source = {"name": "fixture-ha", "kind": "homeassistant-event", "enabled": True,
                   "owner": "fixture-user", "token": "synthetic",
-                  "websocket_url": "wss://ha.example.invalid/api/websocket",
                   "callback_url": "https://receiver.example.invalid/events",
                   "allowed_events": ["relay_test"]}
         structured = options | {"auth_mode": "scoped_bearer", "bearer_grants": [grant], "inputs": [source]}

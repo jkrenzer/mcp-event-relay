@@ -66,7 +66,7 @@ def export(outputs, label="event-relay-ha-aarch64"):
     (assets / "wheels").mkdir(parents=True)
     (app / "relay-src").mkdir()
     (app / "translations").mkdir()
-    for filename in ("run.py", "edge.py"):
+    for filename in ("run.py", "edge.py", "authplane_users.py"):
         copyfile(APP / filename, app / filename)
     copyfile(APP / "translations/en.yaml", app / "translations/en.yaml")
     for filename in sorted((APP.parent / "event_relay").glob("*.py")):
@@ -77,7 +77,7 @@ def export(outputs, label="event-relay-ha-aarch64"):
         raise ValueError("expected one manifest architecture entry")
     (app / "config.yaml").write_text(config, encoding="utf-8", newline="\n")
     (app / ".dockerignore").write_text(
-        "*\n!run.py\n!edge.py\n!relay-src/\n!relay-src/*.py\n!arm64-artifacts/\n!arm64-artifacts/**\n",
+        "*\n!run.py\n!edge.py\n!authplane_users.py\n!relay-src/\n!relay-src/*.py\n!arm64-artifacts/\n!arm64-artifacts/**\n",
         encoding="ascii", newline="\n")
     copyfile(APP / "Dockerfile.arm64-full", app / "Dockerfile")
     for filename in PINS:

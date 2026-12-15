@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from event_relay.core import Rejected
 from event_relay.sources import Feed
-from event_relay.transport_ha import open_ha_subscription
+from event_relay.transport_ha import SUPERVISOR_HA_WS, open_ha_subscription
 from event_relay.transport_mqtt import open_mqtt_subscription
 
 
@@ -136,6 +136,31 @@ class OptionalTransportTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         subscription.close()
         self.assertTrue(options["closed"])
+
+    def test_ha_supervisor_default_uses_internal_address_without_proxy(self):
+        class FakeConnection:
+            def __init__(self):
+                self.messages = iter([{"type": "auth_required"}, {"type": "auth_ok"},
+                                      {"id": 1, "type": "result", "success": True},
+                                      {"id": 2, "type": "result", "success": True}])
+
+            def recv(self, timeout):
+                return json.dumps(next(self.messages))
+
+            def send(self, raw):
+                pass
+
+            def close(self):
+                pass
+
+        def connect(uri, **options):
+            self.assertEqual(uri, "ws://homeassistant:8123/api/websocket")
+            self.assertNotIn("ssl", options)
+            self.assertIsNone(options["proxy"])
+            return FakeConnection()
+
+        subscription = open_ha_subscription(SUPERVISOR_HA_WS, "synthetic", connect=connect)
+        subscription.close()
 
     def test_mqtt_ack_follows_local_acceptance_and_close_waits_for_unsuback(self):
         client, options = FakePaho(), {}

@@ -1,7 +1,7 @@
 FROM mcr.microsoft.com/devcontainers/python@sha256:75c7b97f2e287f4f585777ef7d4a93373f2d600de13fb2b72b066759e6122d23
 WORKDIR /relay
 COPY relay-src ./event_relay
-COPY run.py edge.py /relay/
+COPY run.py edge.py authplane_users.py /relay/
 COPY arm64-artifacts /opt/fixture-artifacts
 RUN set -eu; cd /opt/fixture-artifacts; sha256sum -c SHA256SUMS; \
     mkdir -p /opt/authplane /opt/jose /usr/local/share/licenses/tunnel-client; \

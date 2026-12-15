@@ -1,3 +1,3 @@
-# Event Relay Home Assistant app
+# Event Relay Home Assistant App
 
-Local amd64 packaging prototype. See the [Relay test runbook](../RELAY-TEST-RUNBOOK.md) for staging, tests, reverse-proxy routes, rollback and release gates.
+Repository build for amd64 and aarch64. See the [App documentation](DOCS.md) for configuration and the [test runbook](../RELAY-TEST-RUNBOOK.md) for verification and proxy setup.

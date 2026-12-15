@@ -1,13 +1,16 @@
 configuration:
   auth_mode:
     name: Relay authentication
-    description: Disabled denies all MCP requests. Bearer requires the private relay-bearer file. OAuth requires the optional AuthPlane build and a reviewed issuer, resource and owner.
+    description: Disabled denies all MCP requests. Bearer requires the private relay-bearer file. OAuth requires AuthPlane and an issuer, resource and authorized subject.
   authplane:
     name: Run private AuthPlane
-    description: Off by default. Requires the optional local full build and a reviewed private AuthPlane configuration.
+    description: Off by default. Requires a reviewed private AuthPlane configuration.
+  authplane_admin_ui:
+    name: Expose AuthPlane administration on the private app network
+    description: Off by default. Enables the admin API and UI on app-network port 9001. For a trusted private proxy only.
   tunnel:
     name: Run Secure MCP Tunnel
-    description: Off by default. Requires the optional local full build, a dedicated tunnel ID, a runtime key file and an enabled authentication mode.
+    description: Off by default. Requires a dedicated tunnel ID, a runtime key and an enabled authentication mode.
   edge_oauth:
     name: Enable issuer proxy routes
     description: Off by default. Enables selected AuthPlane routes on the app network. Use a separately configured trusted HTTPS reverse proxy.
@@ -26,23 +29,8 @@ configuration:
   tunnel_id:
     name: Dedicated tunnel ID
     description: Identifier of the approved test tunnel. Enter the key in the private runtime file, never in this field.
-  ha_events_enabled:
-    name: Enable HA event subscriptions
-    description: Off by default. Requires OAuth, the optional HA transport, a private token and reviewed endpoints when the allowlist is nonempty.
-  ha_allowed_events:
-    name: Allowed HA event types
-    description: Up to 16 exact names or nonempty prefixes followed by *. Empty subscribes to nothing. Prefix matching uses a catch-all connection and filters locally.
-  ha_websocket_url:
-    name: Approved HA WebSocket URL
-    description: Exact trusted wss URL ending in /api/websocket. Store the access token in the private file.
-  ha_callback_url:
-    name: Approved Radius callback URL
-    description: Exact HTTPS callback destination for the test subscription. Leave empty when the source is disabled.
   relay_bearer:
     name: Relay bearer token
-    description: Optional. Leave blank to read the corresponding private file.
-  ha_source_token:
-    name: HA event access token
     description: Optional. Leave blank to read the corresponding private file.
   introspection_client_id:
     name: AuthPlane introspection client ID
@@ -74,8 +62,12 @@ configuration:
   oauth_grants:
     name: OAuth subject grants
     description: Bind each registered issuer subject to exact sources and MCP events.
+  oauth_users:
+    name: YAML-managed OAuth users
+    description: Manage local AuthPlane logins and Relay event grants. Use a stable name and one password or private file.
   inputs:
     name: Event input modules
-    description: Configure one Home Assistant input with an owner, endpoints, allowlist and token or token file.
+    description: Configure one Home Assistant input. Leave the WebSocket URL blank for Supervisor DNS. Set the approved callback, event allowlist and token or token file before enabling.
 network:
   8766/tcp: Disabled by default. Enable a host mapping only for a separately restricted proxy.
+  9001/tcp: Disabled by default. Keep off unless using a restricted private administration path.
