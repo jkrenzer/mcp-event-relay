@@ -61,12 +61,12 @@ class EventEndpoint:
         )
         return [{"id": sid, "source": source, "expires": expiry, "name": kind, "context": context}
                 for sid, source, expiry, kind, context in rows
-                if source in principal.sources]
+                if principal.allows(kind, source)]
 
     def delete_subscription(self, principal, sid):
-        row = self.db.execute("SELECT source FROM subscriptions WHERE id=? AND owner=?",
+        row = self.db.execute("SELECT source,kind FROM subscriptions WHERE id=? AND owner=?",
                               (sid, principal.owner)).fetchone()
-        if row is None or row[0] not in principal.sources:
+        if row is None or not principal.allows(row[1], row[0]):
             raise Rejected(404)
         self._delete(principal.owner, sid)
 
@@ -75,7 +75,7 @@ class EventEndpoint:
             "SELECT source FROM subscriptions WHERE id=? AND owner=? AND kind=? AND expires>?",
             (sid, principal.owner, SOURCE_EVENT, int(time.time())),
         ).fetchone()
-        if row is None or row[0] not in principal.sources:
+        if row is None or not principal.allows(SOURCE_EVENT, row[0]):
             raise Rejected(404)
         with self.db:
             if text is None:
@@ -133,6 +133,8 @@ class EventEndpoint:
                 events.append({"name": SOURCE_EVENT, "description": "Bounded external source data",
                                "delivery": ["webhook"], "inputSchema": schema(source=ID_SCHEMA),
                                "payloadSchema": payload})
+            if principal is not None and principal.events is not None:
+                events = [event for event in events if event["name"] in principal.events]
             return {"events": events}
         if method == "ping":
             return {}
@@ -152,7 +154,7 @@ class EventEndpoint:
             raise Rejected(-32602)
         url, source = delivery["url"], args["source"]
         event_name = params["name"]
-        if principal is not None and source not in principal.sources:
+        if principal is not None and not principal.allows(event_name, source):
             raise Rejected(-32001)
         if url != self.approved_url:
             raise Rejected(-32015)
@@ -214,7 +216,7 @@ class EventEndpoint:
 
     def receive_source(self, owner, envelope):
         """Internal sink for the locally configured SourceRegistry owner."""
-        if self.oauth is None or envelope["source"] not in self.oauth.owners.get(owner, ()):
+        if self.oauth is None or not self.oauth.allows(owner, SOURCE_EVENT, envelope["source"]):
             raise Rejected(403)
         payload = {key: value for key, value in envelope.items() if key != "subscription_context"}
         self._deliver(SOURCE_EVENT, envelope["source"], envelope["id"], envelope["timestamp"],
@@ -228,7 +230,7 @@ class EventEndpoint:
         for sid, url, key, owner, context in rows:
             if only_owner is not None and owner != only_owner:
                 continue
-            if self.oauth is not None and source not in self.oauth.owners.get(owner, ()):
+            if self.oauth is not None and not self.oauth.allows(owner, kind, source):
                 continue
             if self.oauth is None and owner != "synthetic":
                 continue

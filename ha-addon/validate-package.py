@@ -36,11 +36,13 @@ def validate_manifest():
         value = options[key]
         if rule == "bool":
             assert value is False, key
-        elif rule == ['str']:
-            assert value == [], key
+        elif rule == "password?":
+            assert value == "", key
+        elif isinstance(rule, list) and len(rule) == 1:
+            assert value == [] and isinstance(rule[0], (dict, str)), key
         elif rule.startswith("match(") and rule.endswith(")"):
             assert value == "" and re.fullmatch(rule[6:-1], value), key
-        elif rule == "list(disabled|bearer|oauth)":
+        elif rule == "list(disabled|bearer|scoped_bearer|oauth)":
             assert value == "disabled", key
         else:
             raise AssertionError(f"unreviewed option rule {key}")
@@ -55,9 +57,46 @@ def validate_manifest():
     with TemporaryDirectory() as work, patch.object(run, "DATA", Path(work)):
         (Path(work) / "options.json").write_text(json.dumps(options), encoding="utf-8")
         assert run.options() == options
+        private = Path(work) / "authplane-private"
+        private.mkdir()
+        (Path(work) / "relay-bearer").write_bytes(b"f" * 32)
+        assert run.secret(options, "relay-bearer") == b"f" * 32
+        assert run.secret(options | {"relay_bearer": "x" * 32}, "relay-bearer") == b"x" * 32
+        from unittest.mock import patch as patch_secret
+
+        with patch_secret.object(run, "generated_secret", return_value=Path(work) / "relay-bearer") as generate:
+            assert run.secret(options, "authplane-admin-key", generate=True) == b"f" * 32
+            generate.assert_called_once_with("authplane-admin-key")
         enabled_empty = options | {"ha_events_enabled": True}
         run.DATA.joinpath("options.json").write_text(json.dumps(enabled_empty), encoding="utf-8")
         assert run.options() == enabled_empty
+        grant = {"owner": "fixture-user", "token_file": "relay-bearer",
+                 "sources": ["fixture-ha"], "events": ["relay.source.v1"]}
+        source = {"name": "fixture-ha", "kind": "homeassistant-event", "enabled": True,
+                  "owner": "fixture-user", "token": "synthetic",
+                  "websocket_url": "wss://ha.example.invalid/api/websocket",
+                  "callback_url": "https://receiver.example.invalid/events",
+                  "allowed_events": ["relay_test"]}
+        structured = options | {"auth_mode": "scoped_bearer", "bearer_grants": [grant], "inputs": [source]}
+        run.DATA.joinpath("options.json").write_text(json.dumps(structured), encoding="utf-8")
+        parsed = run.options()
+        assert parsed["owner"] == "fixture-user" and parsed["ha_allowed_events"] == ["relay_test"]
+        assert run.credential_bytes(grant, "token", "token_file", 256) == b"f" * 32
+        assert run.credential_bytes(source, "token", "token_file", 1024) == b"synthetic"
+        for changes in (
+            {"bearer_grants": [grant | {"token": "x" * 32}]},
+            {"bearer_grants": [grant | {"token_file": "../relay-bearer"}]},
+            {"bearer_grants": [grant, grant]},
+            {"inputs": [source | {"kind": "mqtt"}]},
+            {"credentials": [{"name": "tunnel_runtime_key", "value": "a", "file": "key"}]},
+        ):
+            run.DATA.joinpath("options.json").write_text(json.dumps(structured | changes), encoding="utf-8")
+            try:
+                run.options()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"ambiguous structured options accepted: {tuple(changes)}")
         for changes in ({"resource": "http://relay.internal/mcp"}, {"owner": "bad owner"},
                         {"tunnel_id": "wrong"}, {"edge_oauth": True}, {"auth_mode": "oauth"},
                         {"tunnel": True}, {"edge_mcp": True}, {"ha_allowed_events": ["*"]},

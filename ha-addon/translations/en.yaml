@@ -38,5 +38,44 @@ configuration:
   ha_callback_url:
     name: Approved Radius callback URL
     description: Exact HTTPS callback destination for the test subscription. Leave empty when the source is disabled.
+  relay_bearer:
+    name: Relay bearer token
+    description: Optional. Leave blank to read the corresponding private file.
+  ha_source_token:
+    name: HA event access token
+    description: Optional. Leave blank to read the corresponding private file.
+  introspection_client_id:
+    name: AuthPlane introspection client ID
+    description: Optional. Leave blank to read the corresponding private file.
+  introspection_client_secret:
+    name: AuthPlane introspection client secret
+    description: Optional. Leave blank to read the corresponding private file.
+  authplane_admin_key:
+    name: AuthPlane admin API key
+    description: Optional. Leave blank to use the private file or generate a value on first AuthPlane start.
+  authplane_session_secret:
+    name: AuthPlane session secret
+    description: Optional. Leave blank to use the private file or generate a value on first AuthPlane start.
+  tunnel_runtime_key:
+    name: OpenAI tunnel runtime key
+    description: Optional. Leave blank to read the corresponding private file.
+  bearer_sources:
+    name: Scoped bearer source names
+    description: Exact Relay source names this identity may subscribe to. Use ha for the HA event canary.
+  bearer_events:
+    name: Scoped bearer MCP event names
+    description: Allowed MCP events for this identity. Use relay.source.v1 for HA events or session.finished for session completions.
+  credentials:
+    name: Credential entries
+    description: Use exactly one masked value or private file for each named credential.
+  bearer_grants:
+    name: Bearer identity grants
+    description: Bind a token or token file to an owner and exact sources and MCP events.
+  oauth_grants:
+    name: OAuth subject grants
+    description: Bind each registered issuer subject to exact sources and MCP events.
+  inputs:
+    name: Event input modules
+    description: Configure one Home Assistant input with an owner, endpoints, allowlist and token or token file.
 network:
   8766/tcp: Disabled by default. Enable a host mapping only for a separately restricted proxy.

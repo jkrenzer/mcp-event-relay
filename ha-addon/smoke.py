@@ -57,7 +57,7 @@ def main():
     assert set(os.listdir("/sys/class/net")) == {"lo"}
     assert subprocess.run(["/opt/authplane/authserver", "version"], check=True,
                           capture_output=True).stdout.find(b"0.2.4") >= 0
-    assert Path("/usr/local/bin/tunnel-client").is_file()
+    assert Path("/usr/local/bin/tunnel-client").is_file() == ("--repository" not in sys.argv)
     with app({}) as child:
         assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
         for port in (EDGE, 9000, 9001, 8080):
@@ -70,8 +70,6 @@ def main():
         return value
 
     bearer = make_secret("relay-bearer")
-    make_secret("authplane-admin-key")
-    make_secret("authplane-session-secret")
     (DATA / "authplane.yaml").write_text("{}\n", encoding="ascii")
     config = {"auth_mode": "bearer", "authplane": True, "edge_oauth": True, "edge_mcp": True,
               "resource": "https://" + RESOURCE_HOST + "/relay/mcp", "issuer": ISSUER}
@@ -95,7 +93,31 @@ def main():
         del headers["Authorization"]
         assert request(EDGE, "/relay/mcp", method="POST", headers=headers, body=body)[0] == 401
         refused(8080)
-    print("PASS opt-in AuthPlane metadata/JWKS and authenticated prefixed MCP on isolated edge", flush=True)
+    private = DATA / "authplane-private"
+    files = [private / name for name in ("authplane-admin-key", "authplane-session-secret")]
+    first = [path.read_bytes() for path in files]
+    assert first[0] != first[1] and all(len(value.strip()) == 64 for value in first)
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
+    with app(config) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+    assert [path.read_bytes() for path in files] == first
+    print("PASS opt-in AuthPlane metadata/JWKS, authenticated MCP and generated secrets retained on restart",
+          flush=True)
+    inline_token = secrets.token_hex(32)
+    grants = [
+        {"owner": "ha-owner", "token_file": "relay-bearer", "sources": ["ha"],
+         "events": ["relay.source.v1"]},
+        {"owner": "session-owner", "token": inline_token, "sources": ["coding"],
+         "events": ["session.finished"]},
+    ]
+    with app({"auth_mode": "scoped_bearer", "bearer_grants": grants}) as child:
+        for token, name in ((bearer, "relay.source.v1"), (inline_token, "session.finished")):
+            headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+            body = '{"jsonrpc":"2.0","id":1,"method":"events/list","params":{}}'
+            status, response = eventually(
+                lambda: request(RELAY, "/mcp", method="POST", headers=headers, body=body), child)
+            assert status == 200 and [event["name"] for event in json.loads(response)["result"]["events"]] == [name]
+    print("PASS structured inline and file bearer grants through app startup", flush=True)
     with app({"auth_mode": "oauth"}) as child:
         assert child.wait(timeout=5) != 0
     print("PASS incomplete OAuth configuration fails closed", flush=True)

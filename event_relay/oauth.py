@@ -25,6 +25,10 @@ def https_url(value):
 class Principal:
     owner: str
     sources: frozenset[str]
+    events: frozenset[str] | None = None
+
+    def allows(self, event, source):
+        return source in self.sources and (self.events is None or event in self.events)
 
 
 class OAuthResource:
@@ -36,7 +40,7 @@ class OAuthResource:
     to a trusted key. Both signed and introspected claims must then agree.
     """
 
-    def __init__(self, *, issuer, resource, metadata_url, owners, introspect, verify_token=None):
+    def __init__(self, *, issuer, resource, metadata_url, owners, introspect, verify_token=None, event_grants=None):
         https_url(issuer)
         resource_parts = https_url(resource)
         metadata_parts = https_url(metadata_url)
@@ -52,8 +56,14 @@ class OAuthResource:
                or any(not NAME.fullmatch(source) for source in sources)
                for subject, sources in self.owners.items()):
             raise ValueError("invalid owner or source grant")
+        self.event_grants = {owner: frozenset(events) for owner, events in (event_grants or {}).items()}
+        if self.event_grants.keys() - self.owners.keys():
+            raise ValueError("OAuth event grant has no owner")
         self.introspect = introspect
         self.verify_token = verify_token
+
+    def allows(self, owner, event, source):
+        return Principal(owner, self.owners.get(owner, ()), self.event_grants.get(owner)).allows(event, source)
 
     def metadata(self):
         return {"resource": self.resource, "authorization_servers": [self.issuer],
@@ -104,4 +114,4 @@ class OAuthResource:
         if (type(scope) is not str or len(scope) > 512 or SCOPE not in scope.split(" ")
                 or type(subject) is not str or subject not in self.owners):
             raise Rejected(403)
-        return Principal(subject, self.owners[subject])
+        return Principal(subject, self.owners[subject], self.event_grants.get(subject))

@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.1.4"
+version: "0.1.5"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -26,8 +26,21 @@ options:
   ha_allowed_events: []
   ha_websocket_url: ''
   ha_callback_url: ''
+  relay_bearer: ''
+  ha_source_token: ''
+  introspection_client_id: ''
+  introspection_client_secret: ''
+  authplane_admin_key: ''
+  authplane_session_secret: ''
+  tunnel_runtime_key: ''
+  bearer_sources: []
+  bearer_events: []
+  credentials: []
+  bearer_grants: []
+  oauth_grants: []
+  inputs: []
 schema:
-  auth_mode: list(disabled|bearer|oauth)
+  auth_mode: list(disabled|bearer|scoped_bearer|oauth)
   authplane: bool
   tunnel: bool
   edge_oauth: bool
@@ -42,3 +55,36 @@ schema:
 
   ha_websocket_url: 'match(^(?:wss://[A-Za-z0-9.:-]+/api/websocket)?$)'
   ha_callback_url: 'match(^(?:https://[A-Za-z0-9.-]+/[^ ]*)?$)'
+  relay_bearer: password?
+  ha_source_token: password?
+  introspection_client_id: password?
+  introspection_client_secret: password?
+  authplane_admin_key: password?
+  authplane_session_secret: password?
+  tunnel_runtime_key: password?
+  bearer_sources: [str]
+  bearer_events: [str]
+  credentials:
+    - name: str
+      value: password?
+      file: str?
+  bearer_grants:
+    - owner: str
+      token: password?
+      token_file: str?
+      sources: [str]
+      events: [str]
+  oauth_grants:
+    - subject: str
+      sources: [str]
+      events: [str]
+  inputs:
+    - name: str
+      kind: list(homeassistant-event)
+      enabled: bool
+      owner: str
+      websocket_url: str?
+      callback_url: str?
+      allowed_events: [str]
+      token: password?
+      token_file: str?

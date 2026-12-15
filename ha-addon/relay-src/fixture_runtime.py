@@ -38,7 +38,7 @@ def compose_fixture(config, *, callback_transport=None, source_keys=None):
                     or type(entry["select"]) is not list or not 1 <= len(entry["select"]) <= 16):
                 raise ValueError("invalid or duplicate source configuration")
             name, kind, select = entry["name"], entry["kind"], entry["select"]
-            if any(type(value) is not str for value in select) or len(set(select)) != len(select):
+            if any(type(value) is not str for value in select) or (kind != "session_webhook" and len(set(select)) != len(select)):
                 raise ValueError("invalid source selection")
             if kind == "ha":
                 from .source_ha import HomeAssistantSource
@@ -55,6 +55,13 @@ def compose_fixture(config, *, callback_transport=None, source_keys=None):
                 from .source_mqtt import MQTTSource
 
                 adapter = MQTTSource(select)
+            elif kind == "session_webhook":
+                from .session_webhook import SessionCompletionWebhook
+
+                if name not in keys or len(select) != 2:
+                    raise ValueError("missing fixture signer or package/session binding")
+                package, session = select
+                adapter = SessionCompletionWebhook(keys.pop(name), package=package, session=session)
             elif kind == "webhook":
                 from .source_webhook import WebhookSource
 
