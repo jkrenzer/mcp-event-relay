@@ -125,18 +125,20 @@ def main():
 
     pem_path = DATA / "issuer-public.pem"
     public_pem = pem_path.read_bytes()
-    for pem, expected in ((None, "install the trusted AuthPlane public key"),
-                          (b"synthetic-invalid-pem", "must contain the matching AuthPlane RSA public key")):
-        if pem is None:
-            pem_path.unlink()
-        else:
-            pem_path.write_bytes(pem)
-        (DATA / "options.json").write_text(json.dumps(explicit), encoding="utf-8")
-        failed = subprocess.run([sys.executable, "/relay/run.py"], capture_output=True, timeout=10)
-        assert failed.returncode == 1
-        assert expected in failed.stderr.decode() and b"synthetic-invalid-pem" not in failed.stderr
+    pem_path.unlink()
+    with app(explicit) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+        assert not pem_path.exists()
+    print("PASS automatic signing key from bundled AuthPlane without creating a PEM", flush=True)
+
+    pem_path.write_bytes(b"synthetic-invalid-pem")
+    (DATA / "options.json").write_text(json.dumps(explicit), encoding="utf-8")
+    failed = subprocess.run([sys.executable, "/relay/run.py"], capture_output=True, timeout=10)
+    assert failed.returncode == 1
+    assert b"must contain the matching AuthPlane RSA public key" in failed.stderr
+    assert b"synthetic-invalid-pem" not in failed.stderr
     pem_path.write_bytes(public_pem)
-    print("PASS field-specific missing and invalid issuer public key diagnostics", flush=True)
+    print("PASS explicit PEM overrides JWKS and an invalid pin fails closed", flush=True)
     admin_headers = {"Authorization": "Bearer " + first[0].decode().strip()}
     def accounts():
         status, body = request(9001, "/admin/users", headers=admin_headers)

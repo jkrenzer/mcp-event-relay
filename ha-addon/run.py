@@ -10,7 +10,7 @@ import secrets
 import signal
 import subprocess
 from tempfile import NamedTemporaryFile
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import quote_plus, urlencode
 
 from authplane_users import sync_users
@@ -282,11 +282,51 @@ def options():
     return config
 
 
-def issuer_verifier():
+def bundled_issuer_pem(provider):
+    from cryptography.hazmat.primitives import serialization
+    from jwt.algorithms import RSAAlgorithm
+
+    deadline = monotonic() + 8
+    while provider.poll() is None and monotonic() < deadline:
+        connection = HTTPConnection("127.0.0.1", AUTH_PORT, timeout=min(1, max(0.01, deadline - monotonic())))
+        try:
+            connection.request("GET", "/.well-known/jwks.json")
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise AppConfigError("OAuth signing key: bundled AuthPlane did not return HTTP 200 from its local JWKS.")
+                body = response.read(8193)
+                if len(body) > 8192:
+                    raise ValueError("JWKS exceeds the input limit")
+            document = json.loads(body, object_pairs_hook=unique_object)
+            keys = document.get("keys") if isinstance(document, dict) else None
+            if type(keys) is not list or len(keys) != 1 or type(keys[0]) is not dict:
+                raise ValueError("expected one JWK")
+            key = keys[0]
+            if (key.get("kty") != "RSA" or key.get("alg", "RS256") != "RS256"
+                    or key.get("use", "sig") != "sig" or set(key) & {"d", "p", "q", "dp", "dq", "qi", "oth"}
+                    or not isinstance(key.get("n"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{342,683}", key["n"])
+                    or not isinstance(key.get("e"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,8}", key["e"])):
+                raise ValueError("expected a bounded RSA signing key")
+            public = RSAAlgorithm.from_jwk({field: key[field] for field in ("kty", "n", "e")})
+            return public.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        except (ConnectionRefusedError, TimeoutError, HTTPException):
+            sleep(0.1)
+        except AppConfigError:
+            raise
+        except (ValueError, Rejected, OSError):
+            raise AppConfigError("OAuth signing key: bundled AuthPlane JWKS must contain one valid RS256 public key.") from None
+        finally:
+            connection.close()
+    raise AppConfigError("OAuth signing key: bundled AuthPlane's local JWKS did not become ready. Check AuthPlane startup.")
+
+
+def issuer_verifier(provider):
     try:
         pem = read_bounded(DATA / "issuer-public.pem", 4096)
     except FileNotFoundError:
-        raise AppConfigError("OAuth signing key: install the trusted AuthPlane public key at /data/issuer-public.pem.") from None
+        if provider is None or (DATA / "issuer-public.pem").is_symlink():
+            raise AppConfigError("OAuth signing key: install the trusted AuthPlane public key at /data/issuer-public.pem.") from None
+        pem = bundled_issuer_pem(provider)
     except OSError:
         raise AppConfigError("OAuth signing key: make /data/issuer-public.pem readable by the Relay runtime user.") from None
     except ValueError:
@@ -465,7 +505,7 @@ def run():
                 owners=owners, event_grants=event_grants,
                 introspect=local_introspection(secret(config, "introspection-client-id", minimum=8).decode("ascii"),
                                                secret(config, "introspection-client-secret").decode("ascii")),
-                verify_token=issuer_verifier(),
+                verify_token=issuer_verifier(provider),
             )
         elif mode == "scoped_bearer":
             if config["bearer_grants"]:
