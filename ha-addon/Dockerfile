@@ -3,5 +3,5 @@ WORKDIR /relay
 COPY relay-src ./event_relay
 COPY run.py edge.py /relay/
 ENV PYTHONDONTWRITEBYTECODE=1
-USER vscode
+USER root
 ENTRYPOINT ["python", "/relay/run.py"]

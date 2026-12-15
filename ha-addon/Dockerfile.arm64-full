@@ -10,5 +10,5 @@ RUN set -eu; cd /opt/fixture-artifacts; sha256sum -c SHA256SUMS; \
     chmod 0755 /usr/local/bin/tunnel-client; \
     python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: --require-hashes --find-links wheels --target /opt/jose -r requirements.lock
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/jose
-USER vscode
+USER root
 ENTRYPOINT ["python", "/relay/run.py"]

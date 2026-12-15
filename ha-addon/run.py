@@ -112,8 +112,32 @@ class TunnelOnlyOAuth(OAuthResource):
         return challenge
 
 
+def startup_options():
+    try:
+        config = options()
+    except PermissionError:
+        raise SystemExit("Cannot read Supervisor options.json: permission denied") from None
+    except FileNotFoundError:
+        raise SystemExit("Supervisor options.json is missing") from None
+    except (OSError, ValueError, Rejected):
+        raise SystemExit("Supervisor options.json is invalid or unreadable") from None
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        import pwd
+
+        try:
+            account = pwd.getpwnam("vscode")
+            if account.pw_uid == 0 or account.pw_gid == 0:
+                raise ValueError("invalid runtime account")
+            os.setgroups([])
+            os.setgid(account.pw_gid)
+            os.setuid(account.pw_uid)
+        except (KeyError, OSError, ValueError):
+            raise SystemExit("Cannot switch to the unprivileged Relay runtime user") from None
+    return config
+
+
 def run():
-    config = options()
+    config = startup_options()
     for option, binary in (("authplane", "/opt/authplane/authserver"),
                            ("tunnel", "/usr/local/bin/tunnel-client")):
         if config[option] and not Path(binary).is_file():
