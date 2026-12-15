@@ -1,0 +1,135 @@
+"""Loopback-only MCP runtime and direct HTTPS primitives for the canary."""
+from contextlib import contextmanager, ExitStack
+from http.client import HTTPException, HTTPSConnection
+from http.server import HTTPServer
+from ipaddress import IPv4Address
+from queue import Empty, Queue
+import socket
+import ssl
+from threading import Lock, Thread, Timer
+from time import monotonic
+
+from .callback_policy import CallbackPolicy
+from .core import MAX_BODY, Relay
+from .mcp_test import EventEndpoint, handler_for
+
+
+def remaining(deadline):
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError("callback deadline exceeded")
+    return seconds
+
+
+class BoundedResolver:
+    """Keep at most one OS resolver call outstanding per runtime."""
+
+    def __init__(self):
+        self._active = Lock()
+
+    def __call__(self, host, *, deadline):
+        remaining(deadline)
+        if not self._active.acquire(blocking=False):
+            raise OSError("callback resolver busy")
+        answers = Queue(maxsize=1)
+
+        def lookup():
+            try:
+                rows = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM,
+                                          proto=socket.IPPROTO_TCP)
+                answers.put(tuple(dict.fromkeys(row[4][0] for row in rows)))
+            except OSError as exc:
+                answers.put(exc)
+            finally:
+                self._active.release()
+
+        try:
+            Thread(target=lookup, daemon=True).start()
+        except RuntimeError:
+            self._active.release()
+            raise
+        try:
+            result = answers.get(timeout=remaining(deadline))
+        except Empty:
+            raise TimeoutError("callback resolution deadline exceeded") from None
+        if isinstance(result, OSError):
+            raise OSError("callback resolution failed") from None
+        return result
+
+
+def _interrupt(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _dial(sock, address):
+    sock.connect((address, 443))
+
+
+def send_https(host, address, target, body, headers, *, deadline, max_response):
+    """Use stdlib HTTP and verified TLS over the already checked numeric peer."""
+    peer = IPv4Address(address)
+    if not peer.is_global or peer.is_multicast:
+        raise OSError("callback address rejected")
+    if not 0 <= max_response <= MAX_BODY:
+        raise ValueError("invalid response bound")
+    context = ssl.create_default_context()
+    with ExitStack() as cleanup:
+        raw = cleanup.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        raw.settimeout(remaining(deadline))
+        _dial(raw, str(peer))
+        # Keep a duplicate FD so expiry interrupts TLS handshake, headers and
+        # body even after SSL has taken ownership of the original socket.
+        interrupt_socket = cleanup.enter_context(raw.dup())
+        timer = Timer(remaining(deadline), _interrupt, (interrupt_socket,))
+        timer.daemon = True
+        timer.start()
+
+        def stop_timer():
+            timer.cancel()
+            timer.join()
+
+        cleanup.callback(stop_timer)
+        raw.settimeout(remaining(deadline))
+        tls = cleanup.enter_context(context.wrap_socket(raw, server_hostname=host))
+        tls.settimeout(remaining(deadline))
+        connection = HTTPSConnection(host, 443, context=context)
+        connection.sock = tls
+        cleanup.callback(connection.close)
+        try:
+            connection.request("POST", target, body=body, headers=headers)
+            with connection.getresponse() as response:
+                if not 200 <= response.status < 300:
+                    raise OSError("callback status rejected")
+                if response.length is not None and response.length > max_response:
+                    raise OSError("callback response too large")
+                data = response.read(max_response + 1)
+                if len(data) > max_response:
+                    raise OSError("callback response too large")
+                remaining(deadline)
+                return response.status, data
+        except HTTPException:
+            raise OSError("invalid callback response") from None
+
+
+@contextmanager
+def private_runtime(path, bearer, producer_token, *, oauth=None, approved_callback=None, port=0):
+    """Own state and serve one request at a time on the caller's thread.
+
+    Call server.handle_request() and relay.tick() on that same thread.
+    No callback capability exists unless an approved URL is supplied.
+    """
+    callback = None
+    if approved_callback is not None:
+        callback = CallbackPolicy(approved_callback, resolve=BoundedResolver(), send=send_https)
+    endpoint = EventEndpoint(path, bearer, oauth=oauth, approved_url=approved_callback,
+                             callback_transport=callback)
+    try:
+        relay = Relay(producer_token, endpoint)
+        with HTTPServer(("127.0.0.1", port), handler_for(endpoint)) as server:
+            server.timeout = 0.25
+            yield server, relay
+    finally:
+        endpoint.db.close()

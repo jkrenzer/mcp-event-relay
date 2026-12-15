@@ -1,0 +1,21 @@
+services:
+  verify-transport:
+    profiles: [transport-fixture]
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile.relay-transport-verify
+      network: none
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:size=96m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: ${RELAY_WHEELHOUSE:?Set the approved offline wheelhouse path}
+        target: /wheelhouse
+        read_only: true
+        bind:
+          create_host_path: false

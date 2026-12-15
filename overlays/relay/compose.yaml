@@ -1,0 +1,10 @@
+schema:
+  version: 1
+  kind: schema.krenzer.space/dotlayers/compose/v1
+name: Event Relay pilot agents
+id: event-relay-agents
+uuid: 2dfccd5a-58d5-452f-b698-0f74791ee002
+overlays:
+  - builtin:recipes/team
+  - builtin:modules/serena
+  - builtin:modules/serena-navigation

@@ -1,0 +1,9 @@
+FROM mcr.microsoft.com/devcontainers/python@sha256:9cd733cb27632a0909cfb3499ae053a346d477d4b042edb7f13f27a41f18c553
+WORKDIR /relay
+COPY event_relay ./event_relay
+COPY requirements-ha-linux-amd64.txt requirements-mqtt-linux-amd64.txt ./
+COPY tools/verify_optional_transport.py tools/optional_transport_fixture.py ./tools/
+COPY tools/introspection_tls_fixture.py ./tools/
+USER vscode
+ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+ENTRYPOINT ["timeout", "90s", "python", "/relay/tools/verify_optional_transport.py"]

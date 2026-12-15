@@ -1,0 +1,23 @@
+# Explicit discovery-only overlay. The review-only file remains inert alone.
+services:
+  relay:
+    entrypoint: ["python", "-m", "event_relay.tunnel_discovery"]
+    command: []
+    network_mode: !reset null
+    secrets: [relay_bearer]
+  tunnel-client:
+    entrypoint: ["/usr/bin/tunnel-client", "run"]
+    command: ["--control-plane.api-key=file:/run/secrets/tunnel_runtime_key"]
+    network_mode: "service:relay"
+    depends_on: [relay]
+    environment:
+      CONTROL_PLANE_TUNNEL_ID: ${RELAY_TUNNEL_ID:?Set the dedicated Relay tunnel ID}
+      MCP_SERVER_URL: http://127.0.0.1:8765/mcp
+      MCP_STARTUP_WAIT_TIMEOUT: "10s"
+      HEALTH_LISTEN_ADDR: "127.0.0.1:8080"
+    secrets: [tunnel_runtime_key]
+secrets:
+  relay_bearer:
+    file: ${RELAY_BEARER_FILE:?Set an external runtime secret file path}
+  tunnel_runtime_key:
+    file: ${RELAY_TUNNEL_KEY_FILE:?Set an external runtime key file path}

@@ -1,0 +1,39 @@
+services:
+  authplane:
+    profiles: [authplane-fixture]
+    image: mcr.microsoft.com/devcontainers/python@sha256:9cd733cb27632a0909cfb3499ae053a346d477d4b042edb7f13f27a41f18c553
+    platform: linux/amd64
+    pull_policy: never
+    network_mode: none
+    user: vscode
+    working_dir: /relay
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=96m,mode=1777
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /tmp/jose
+    volumes:
+      - type: bind
+        source: ../../outputs/authplane-v0.2.4-verification/authserver_0.2.4_linux_amd64.tar.gz
+        target: /authplane.tar.gz
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../outputs/authplane-jose-linux-wheelhouse
+        target: /wheels
+        read_only: true
+        bind: {create_host_path: false}
+      - ./event_relay:/relay/event_relay:ro
+      - ./tools/authplane-linux-cp314.lock:/relay/tools/authplane-linux-cp314.lock:ro
+      - ./tools/authplane_loopback_fixture.py:/relay/tools/authplane_loopback_fixture.py:ro
+      - ./tools/authplane_relay_http.py:/relay/tools/authplane_relay_http.py:ro
+    entrypoint: ["/usr/bin/timeout", "90s", "/bin/sh", "-ec"]
+    command:
+      - |
+        printf '%s  %s\n' 35eb96366fef2bb5533b426550aad04277853dbbcff9576be7832358d197c795 /authplane.tar.gz | sha256sum -c
+        tar -xzf /authplane.tar.gz -C /tmp authserver
+        python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: --quiet --require-hashes --find-links /wheels --target /tmp/jose -r tools/authplane-linux-cp314.lock
+        exec python -m tools.authplane_loopback_fixture /tmp/authserver --metadata-only

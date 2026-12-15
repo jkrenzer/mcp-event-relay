@@ -1,0 +1,14 @@
+{
+  "name": "Synthetic event relay pilot",
+  "build": {"dockerfile": "Dockerfile", "context": "..", "target": "development"},
+  "remoteUser": "vscode",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "openai.chatgpt"
+      ],
+      "settings": {"python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python"}
+    }
+  }
+}

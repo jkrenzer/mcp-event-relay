@@ -1,0 +1,2 @@
+# CPython 3.14 Linux amd64 glibc wheel from the approved offline wheelhouse.
+websockets==16.0 --hash=sha256:781caf5e8eee67f663126490c2f96f40906594cb86b408a703630f95550a8c3e

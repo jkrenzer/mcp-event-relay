@@ -1,0 +1,325 @@
+"""Stateless HTTP pilot for one synthetic principal. Outbound I/O is injected."""
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import secrets
+import sqlite3
+import time
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlsplit
+
+from .core import MAX_BODY, NAME, Rejected, SessionFinished, load_object
+from .oauth import Principal
+from .sources import redact
+
+VERSION = "2025-03-26"
+EVENT = "session.finished"
+SOURCE_EVENT = "relay.source.v1"
+ID_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 64,
+             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"}
+
+
+def schema(**fields):
+    return {"type": "object", "properties": fields, "required": list(fields),
+            "additionalProperties": False}
+
+
+class EventEndpoint:
+    def __init__(self, path, token=None, *, oauth=None, approved_url=None, callback_transport=None):
+        if oauth is None and (type(token) is not bytes or len(token) < 32 or not token.isascii()):
+            raise ValueError("invalid test bearer credential")
+        if oauth is not None and token is not None:
+            raise ValueError("OAuth cannot fall back to the fixture bearer")
+        self.token = token
+        self.oauth = oauth
+        self.approved_url = approved_url
+        self._callback_transport = callback_transport
+        self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS subscriptions
+              (id TEXT PRIMARY KEY, source TEXT, url TEXT, secret BLOB, expires INTEGER);
+            CREATE TABLE IF NOT EXISTS delivered
+              (subscription TEXT, event TEXT, PRIMARY KEY(subscription, event));
+            CREATE TABLE IF NOT EXISTS subscription_context
+              (subscription TEXT PRIMARY KEY, text TEXT NOT NULL);
+        """)
+        if "owner" not in {row[1] for row in self.db.execute("PRAGMA table_info(subscriptions)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE subscriptions ADD COLUMN owner TEXT NOT NULL DEFAULT 'synthetic'")
+        if "kind" not in {row[1] for row in self.db.execute("PRAGMA table_info(subscriptions)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE subscriptions ADD COLUMN kind TEXT NOT NULL DEFAULT 'session.finished'")
+
+    def list_subscriptions(self, principal):
+        rows = self.db.execute(
+            "SELECT id,source,expires,kind,text FROM subscriptions "
+            "LEFT JOIN subscription_context ON subscription=id "
+            "WHERE owner=? AND expires>? ORDER BY id",
+            (principal.owner, int(time.time())),
+        )
+        return [{"id": sid, "source": source, "expires": expiry, "name": kind, "context": context}
+                for sid, source, expiry, kind, context in rows
+                if source in principal.sources]
+
+    def delete_subscription(self, principal, sid):
+        row = self.db.execute("SELECT source FROM subscriptions WHERE id=? AND owner=?",
+                              (sid, principal.owner)).fetchone()
+        if row is None or row[0] not in principal.sources:
+            raise Rejected(404)
+        self._delete(principal.owner, sid)
+
+    def set_subscription_context(self, principal, sid, text):
+        row = self.db.execute(
+            "SELECT source FROM subscriptions WHERE id=? AND owner=? AND kind=? AND expires>?",
+            (sid, principal.owner, SOURCE_EVENT, int(time.time())),
+        ).fetchone()
+        if row is None or row[0] not in principal.sources:
+            raise Rejected(404)
+        with self.db:
+            if text is None:
+                self.db.execute("DELETE FROM subscription_context WHERE subscription=?", (sid,))
+                return
+            if type(text) is not str or not 1 <= len(text) <= 256:
+                raise Rejected(400)
+            text = redact(text)
+            # Keep worst-case JSON escaping within the 2 KiB callback bound.
+            if len(json.dumps(text, ensure_ascii=False).encode()) > 256:
+                raise Rejected(413)
+            self.db.execute("INSERT OR REPLACE INTO subscription_context VALUES (?,?)", (sid, text))
+
+    def _delete(self, owner, sid):
+        with self.db:
+            deleted = self.db.execute("DELETE FROM subscriptions WHERE id=? AND owner=?", (sid, owner))
+            if deleted.rowcount:
+                self.db.execute("DELETE FROM delivered WHERE subscription=?", (sid,))
+                self.db.execute("DELETE FROM subscription_context WHERE subscription=?", (sid,))
+
+    def post(self, url, key, sid, message_id, payload):
+        # URL approval alone never enables I/O.
+        if url != self.approved_url or self._callback_transport is None:
+            raise OSError("callback transport disabled")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        if len(body) > MAX_BODY:
+            raise OSError("callback payload too large")
+        timestamp = str(int(time.time()))
+        signed = f"{message_id}.{timestamp}.".encode() + body
+        signature = base64.b64encode(hmac.digest(key, signed, "sha256")).decode()
+        return self._callback_transport(url, body, {
+            "Content-Type": "application/json", "webhook-id": message_id,
+            "webhook-timestamp": timestamp, "webhook-signature": f"v1,{signature}",
+            "X-MCP-Subscription-Id": sid,
+        })
+
+    def dispatch(self, method, params, principal=None):
+        if principal is None and self.oauth is not None:
+            raise Rejected(-32001)
+        if method == "initialize":
+            return {"protocolVersion": VERSION, "capabilities": {"events": {}},
+                    "serverInfo": {"name": "relay-synthetic", "version": "0.1.0"}}
+        if method == "events/list":
+            events = [{"name": EVENT, "description": "Synthetic session completion",
+                    "delivery": ["webhook"], "inputSchema": schema(source=ID_SCHEMA),
+                    "payloadSchema": schema(source=ID_SCHEMA, session_id=ID_SCHEMA,
+                                             outcome={"enum": ["success", "failure",
+                                                               "cancelled", "unknown"]})}]
+            if principal is not None:
+                payload = schema(version={"const": 1}, id=ID_SCHEMA, source=ID_SCHEMA,
+                                 type=ID_SCHEMA, timestamp={"type": "string", "format": "date-time"},
+                                 producer=schema(id=ID_SCHEMA, payload={"type": "object"}))
+                payload["properties"]["subscription_context"] = schema(
+                    author=ID_SCHEMA, text={"type": "string", "maxLength": 256})
+                events.append({"name": SOURCE_EVENT, "description": "Bounded external source data",
+                               "delivery": ["webhook"], "inputSchema": schema(source=ID_SCHEMA),
+                               "payloadSchema": payload})
+            return {"events": events}
+        if method == "ping":
+            return {}
+        if method not in ("events/subscribe", "events/unsubscribe"):
+            raise Rejected(-32601)
+        subscribe = method == "events/subscribe"
+        required = {"name", "arguments", "delivery"}
+        args, delivery = params.get("arguments"), params.get("delivery")
+        if (not required <= params.keys() or params.keys() - required - {"cursor", "ttlMs"}
+                or params["name"] not in ((EVENT, SOURCE_EVENT) if principal is not None else (EVENT,))
+                or params.get("cursor") is not None
+                or type(args) is not dict or set(args) != {"source"}
+                or type(args["source"]) is not str or not NAME.fullmatch(args["source"])
+                or type(delivery) is not dict
+                or set(delivery) != ({"mode", "url", "secret"} if subscribe else {"mode", "url"})
+                or delivery["mode"] != "webhook" or type(delivery["url"]) is not str):
+            raise Rejected(-32602)
+        url, source = delivery["url"], args["source"]
+        event_name = params["name"]
+        if principal is not None and source not in principal.sources:
+            raise Rejected(-32001)
+        if url != self.approved_url:
+            raise Rejected(-32015)
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.fragment):
+            raise Rejected(-32015)
+        owner = principal.owner if principal is not None else "synthetic"
+        sid = "sub_" + hashlib.sha256(json.dumps([owner, url, event_name, source]).encode()).hexdigest()
+        if not subscribe:
+            self._delete(owner, sid)
+            return {}
+        ttl = params.get("ttlMs")
+        if ttl is not None and (type(ttl) is not int or ttl < 1000):
+            raise Rejected(-32602)
+        secret = delivery["secret"]
+        try:
+            if type(secret) is not str or not secret.startswith("whsec_"):
+                raise ValueError()
+            key = base64.b64decode(secret[6:], validate=True)
+            if not 24 <= len(key) <= 64:
+                raise ValueError()
+        except (ValueError, binascii.Error):
+            raise Rejected(-32602) from None
+        now = int(time.time())
+        with self.db:
+            self.db.execute("DELETE FROM delivered WHERE subscription IN "
+                            "(SELECT id FROM subscriptions WHERE expires<=?)", (now,))
+            self.db.execute("DELETE FROM subscription_context WHERE subscription IN "
+                            "(SELECT id FROM subscriptions WHERE expires<=?)", (now,))
+            self.db.execute("DELETE FROM subscriptions WHERE expires<=?", (now,))
+        existing = self.db.execute("SELECT secret FROM subscriptions WHERE id=?", (sid,)).fetchone()
+        if existing is None and self.db.execute("SELECT count(*) FROM subscriptions").fetchone()[0] >= 8:
+            raise Rejected(-32602)
+        if existing is None or not hmac.compare_digest(existing[0], key):
+            challenge = secrets.token_hex(24)
+            try:
+                status, response = self.post(url, key, sid, "verify_" + secrets.token_hex(16),
+                                             {"type": "verification", "challenge": challenge})
+                echo = load_object(response).get("challenge")
+                if (not 200 <= status < 300 or type(echo) is not str or not echo.isascii()
+                        or not hmac.compare_digest(echo, challenge)):
+                    raise OSError("challenge mismatch")
+            except (OSError, Rejected):
+                raise Rejected(-32015) from None
+        expires = int(time.time()) + min(300, ttl // 1000 if ttl is not None else 300)
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO subscriptions "
+                            "(id,source,url,secret,expires,owner,kind) VALUES (?,?,?,?,?,?,?)",
+                            (sid, source, url, key, expires, owner, event_name))
+        return {"id": sid, "refreshBefore": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)),
+                "cursor": None, "truncated": False}
+
+    def receive(self, event):
+        if not isinstance(event, SessionFinished):
+            return
+        self._deliver(EVENT, event.source, event.event_id, event.timestamp,
+                      {"source": event.source, "session_id": event.session_id, "outcome": event.outcome})
+
+    def receive_source(self, owner, envelope):
+        """Internal sink for the locally configured SourceRegistry owner."""
+        if self.oauth is None or envelope["source"] not in self.oauth.owners.get(owner, ()):
+            raise Rejected(403)
+        payload = {key: value for key, value in envelope.items() if key != "subscription_context"}
+        self._deliver(SOURCE_EVENT, envelope["source"], envelope["id"], envelope["timestamp"],
+                      payload, only_owner=owner)
+
+    def _deliver(self, kind, source, event_id, timestamp, payload, *, only_owner=None):
+        rows = self.db.execute("SELECT id,url,secret,owner,text FROM subscriptions "
+                               "LEFT JOIN subscription_context ON subscription=id "
+                               "WHERE source=? AND expires>? AND kind=?",
+                               (source, int(time.time()), kind)).fetchall()
+        for sid, url, key, owner, context in rows:
+            if only_owner is not None and owner != only_owner:
+                continue
+            if self.oauth is not None and source not in self.oauth.owners.get(owner, ()):
+                continue
+            if self.oauth is None and owner != "synthetic":
+                continue
+            if self.db.execute("SELECT 1 FROM delivered WHERE subscription=? AND event=?",
+                               (sid, event_id)).fetchone():
+                continue
+            if self.db.execute("SELECT count(*) FROM delivered WHERE subscription=?",
+                               (sid,)).fetchone()[0] >= 128:
+                raise OSError("test delivery ledger full")
+            data = payload if context is None else payload | {
+                "subscription_context": {"author": owner, "text": context},
+            }
+            status, _ = self.post(url, key, sid, event_id, {
+                "eventId": event_id, "name": kind, "timestamp": timestamp,
+                "data": data, "cursor": None,
+            })
+            if not 200 <= status < 300:
+                raise OSError("callback rejected")
+            with self.db:
+                self.db.execute("INSERT INTO delivered VALUES (?,?)", (sid, event_id))
+
+
+def handler_for(endpoint):
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(2)
+            super().setup()
+
+        def log_message(self, *_):
+            pass
+
+        def respond(self, status, value=None, *, challenge=None):
+            body = b"" if value is None else json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if challenge:
+                self.send_header("WWW-Authenticate", challenge)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if endpoint.oauth is not None and self.path == endpoint.oauth.metadata_path:
+                return self.respond(200, endpoint.oauth.metadata())
+            self.respond(405 if self.path == "/mcp" else 404)
+
+        def do_POST(self):
+            if self.path != "/mcp":
+                return self.respond(404)
+            if self.headers.get("Origin") is not None:
+                return self.respond(403)
+            auth = self.headers.get_all("Authorization", [])
+            principal = None
+            if endpoint.oauth is not None:
+                try:
+                    principal = endpoint.oauth.authenticate(auth)
+                except Rejected as exc:
+                    challenge = endpoint.oauth.challenge(exc.status) if exc.status in (401, 403) else None
+                    return self.respond(exc.status, challenge=challenge)
+            elif (len(auth) != 1 or not auth[0].isascii()
+                    or not hmac.compare_digest(auth[0].encode(), b"Bearer " + endpoint.token)):
+                return self.respond(401)
+            lengths = self.headers.get_all("Content-Length", [])
+            if (self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1
+                    or len(lengths[0]) > 5 or not lengths[0].isascii() or not lengths[0].isdigit()):
+                return self.respond(400)
+            size = int(lengths[0])
+            if size > MAX_BODY:
+                return self.respond(413)
+            if self.headers.get_content_type() != "application/json":
+                return self.respond(415)
+            request_id = None
+            try:
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    return self.respond(400)
+                request = load_object(raw)
+                request_id = request.get("id")
+                method, params = request.get("method"), request.get("params", {})
+                if (request.get("jsonrpc") != "2.0" or type(method) is not str
+                        or type(params) is not dict or type(request_id) not in (str, int, type(None))):
+                    request_id = None
+                    raise Rejected(-32600)
+                if request_id is None and method == "notifications/initialized":
+                    return self.respond(202)
+                if request_id is None:
+                    raise Rejected(-32600)
+                result = endpoint.dispatch(method, params, principal)
+                reply = {"result": result}
+            except Rejected as exc:
+                code = exc.status if exc.status < 0 else -32700
+                reply = {"error": {"code": code, "message": "Request rejected"}}
+            return self.respond(200, {"jsonrpc": "2.0", "id": request_id, **reply})
+    return Handler

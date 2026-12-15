@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Relay local state and test assets
+/tmp/
+/ha-addon/staged/
+/outputs/
+/test-credentials/
+*.pem
+*.key
+.env
+.env.*
+.venv/

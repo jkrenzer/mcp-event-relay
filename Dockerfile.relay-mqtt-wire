@@ -1,0 +1,7 @@
+FROM mcr.microsoft.com/devcontainers/python@sha256:9cd733cb27632a0909cfb3499ae053a346d477d4b042edb7f13f27a41f18c553
+WORKDIR /relay
+COPY event_relay ./event_relay
+COPY requirements-mqtt-linux-amd64.txt ./
+COPY tools/optional_transport_fixture.py tools/mqtt_wire_fixture.py ./tools/
+ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+USER vscode

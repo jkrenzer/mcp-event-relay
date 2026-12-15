@@ -1,0 +1,62 @@
+services:
+  material:
+    profiles: [mqtt-wire]
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile.relay-mqtt-wire
+      network: none
+    image: relay-mqtt-wire-fixture:local
+    network_mode: none
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=8m,mode=1777"]
+    volumes: ["material:/fixture"]
+    command: ["timeout", "25s", "python", "-m", "tools.mqtt_wire_fixture", "material"]
+  broker:
+    profiles: [mqtt-wire]
+    platform: linux/amd64
+    image: docker.io/library/eclipse-mosquitto@sha256:c33ca2d1b3d00bd5fd96a168558c489ed8ef1e4c9ae36a06031b77edf8499035
+    pull_policy: never
+    depends_on:
+      material:
+        condition: service_completed_successfully
+    network_mode: none
+    user: "1883:1883"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=8m,mode=1777", "/mosquitto/data:size=1m", "/mosquitto/log:size=1m"]
+    volumes: ["material:/fixture:ro"]
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        /usr/bin/mosquitto_passwd -b -c /tmp/fixture.pass relay-subscriber synthetic-subscriber
+        /usr/bin/mosquitto_passwd -b /tmp/fixture.pass fixture-publisher synthetic-publisher
+        exec /usr/sbin/mosquitto -c /fixture/mosquitto.conf
+  client:
+    profiles: [mqtt-wire]
+    platform: linux/amd64
+    image: relay-mqtt-wire-fixture:local
+    pull_policy: never
+    network_mode: "service:broker"
+    depends_on: [broker]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=96m,mode=1777"]
+    volumes:
+      - material:/fixture:ro
+      - type: bind
+        source: ${RELAY_WHEELHOUSE:?Set the approved offline wheelhouse path}
+        target: /wheelhouse
+        read_only: true
+        bind:
+          create_host_path: false
+    command: ["timeout", "90s", "python", "-m", "tools.mqtt_wire_fixture", "verify"]
+volumes:
+  material:

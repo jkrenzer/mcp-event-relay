@@ -1,0 +1,30 @@
+configuration:
+  auth_mode:
+    name: Relay authentication
+    description: Disabled denies all MCP requests. Bearer requires the private relay-bearer file. OAuth requires the optional AuthPlane build and a reviewed issuer, resource and owner.
+  authplane:
+    name: Run private AuthPlane
+    description: Off by default. Requires the optional local full build and a reviewed private AuthPlane configuration.
+  tunnel:
+    name: Run Secure MCP Tunnel
+    description: Off by default. Requires the optional local full build, a dedicated tunnel ID, a runtime key file and an enabled authentication mode.
+  edge_oauth:
+    name: Enable issuer proxy routes
+    description: Off by default. Enables selected AuthPlane routes on the app network. Use a separately configured trusted HTTPS reverse proxy.
+  edge_mcp:
+    name: Enable direct MCP proxy routes
+    description: Off by default. Enables the exact configured MCP path on the app network. Leave off for tunnel-only MCP.
+  resource:
+    name: Canonical MCP resource URL
+    description: Exact HTTPS URL, including its path. Required for OAuth or direct MCP.
+  issuer:
+    name: Canonical OAuth issuer
+    description: Exact HTTPS origin with no path or trailing slash. Required when AuthPlane is enabled.
+  owner:
+    name: OAuth owner subject
+    description: Exact subject identifier provisioned at the issuer. Required in OAuth mode.
+  tunnel_id:
+    name: Dedicated tunnel ID
+    description: Identifier of the approved test tunnel. Enter the key in the private runtime file, never in this field.
+network:
+  8766/tcp: Disabled by default. Enable a host mapping only for a separately restricted proxy.

@@ -1,0 +1,21 @@
+# Event Relay test app
+
+Use a disposable amd64 Home Assistant OS instance. For a local test, copy this app folder, including relay-src, to local_apps/ha-addon. Reload the app store, select Event Relay, and choose Install. Alternatively, add the HTTPS Git URL of the repository to the test instance and choose Event Relay from Event Relay Test Apps. Only use the repository once it has been published to a test URL your guest can reach. The Supervisor build may need to pull the digest-pinned base image.
+
+## Safe first start
+
+Leave the default options and host port unchanged. Start the app manually and check Logs for Relay app ready on container loopback. The app denies MCP requests, publishes no host port, and leaves AuthPlane, reverse-proxy routes, and the tunnel off. The repository image includes Relay only. AuthPlane and the tunnel require the separately built private image described in the canonical runbook.
+
+For a local bearer test, provide a synthetic private /data/relay-bearer file through a guest-approved private file path and select Bearer authentication. Private runtime files are independent of the Supervisor options and must be readable by the app process. The optional direct MCP edge additionally requires an exact HTTPS resource URL, including its path. Keep the port mapping disabled unless testing a separately restricted HTTPS reverse proxy. The app does not expose a producer or callback as part of this test.
+
+## Configuration and troubleshooting
+
+The Configuration tab describes each setting. Supervisor validates basic option shape when saving. The app checks canonical URLs, combinations of options, and runtime prerequisites at startup. Configuration changes require an app restart. Keep credentials out of Options and app logs.
+
+If an optional binary is missing, disable its option and use the repository build for the test. For a configuration or startup error, first restore the safe defaults. Confirm you are using amd64 and that Supervisor provided a readable /data/options.json. The test guest's actual /data ownership and Supervisor lifecycle still need verification.
+
+## Stop and uninstall
+
+Use Stop and then Uninstall on the Event Relay app page in the disposable test guest. Confirm the app is absent from the installed list. If you imported a local copy, remove only that copy after confirming its guest path. If testing a repository URL, remove that repository only if it was added for this test alone.
+
+See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for private full-image staging, exact runtime files, NGINX Proxy Manager and nginx routing, licensing and release gates, and prior local test evidence.

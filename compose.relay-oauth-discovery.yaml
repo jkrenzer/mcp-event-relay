@@ -1,0 +1,33 @@
+# Explicit OAuth metadata-only overlay. Use with compose.relay-canary.yaml.
+services:
+  relay:
+    entrypoint: ["timeout", "2700", "python", "-m", "event_relay.oauth_tunnel_discovery"]
+    command: []
+    network_mode: !reset null
+    environment:
+      RELAY_OAUTH_RESOURCE: ${RELAY_OAUTH_RESOURCE:?Set the verified test connection resource}
+      RELAY_OAUTH_ISSUER: ${RELAY_OAUTH_ISSUER:?Set the reviewed OAuth issuer}
+      RELAY_OAUTH_ISSUER_ORIGIN: ${RELAY_OAUTH_ISSUER_ORIGIN:?Set the reviewed issuer origin}
+    healthcheck:
+      test: ["CMD", "python", "-c", "from http.client import HTTPConnection; c=HTTPConnection('127.0.0.1',8765,timeout=1); c.request('POST','/mcp'); r=c.getresponse(); raise SystemExit(0 if r.status == 401 and r.getheader('WWW-Authenticate','').startswith('Bearer resource_metadata=') else 1)"]
+      interval: 2s
+      timeout: 2s
+      retries: 5
+  tunnel-client:
+    entrypoint: ["/usr/bin/tunnel-client", "run"]
+    command: ["--control-plane.api-key=file:/run/secrets/tunnel_runtime_key"]
+    network_mode: "service:relay"
+    depends_on:
+      relay:
+        condition: service_healthy
+    environment:
+      CONTROL_PLANE_TUNNEL_ID: ${RELAY_TUNNEL_ID:?Set the dedicated Relay test tunnel ID}
+      MCP_SERVER_URL: http://127.0.0.1:8765/mcp
+      MCP_STARTUP_WAIT_TIMEOUT: "10s"
+      MCP_OAUTH_TRUSTED_ORIGINS: ${RELAY_OAUTH_ISSUER_ORIGIN:?Set the reviewed issuer origin}
+      HARPOON_ALLOW_PLAINTEXT_HTTP: "true"
+      HEALTH_LISTEN_ADDR: "127.0.0.1:8080"
+    secrets: [tunnel_runtime_key]
+secrets:
+  tunnel_runtime_key:
+    file: ${RELAY_TUNNEL_KEY_FILE:?Set the existing external runtime key file reference}

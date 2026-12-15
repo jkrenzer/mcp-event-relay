@@ -1,0 +1,22 @@
+# Review-only. Both services fail closed even if explicitly selected.
+services:
+  relay:
+    profiles: [tunnel-canary]
+    build:
+      context: .
+      dockerfile: Dockerfile.relay-test
+    entrypoint: ["/bin/false"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  tunnel-client:
+    profiles: [tunnel-canary]
+    image: ghcr.io/openai/tunnel-client@sha256:9492674cc8cd7cd3fcd730e9f51172dcfa84e59980796caab10199ed4541a3e5
+    platform: linux/amd64
+    pull_policy: never
+    entrypoint: ["/bin/false"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]

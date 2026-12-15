@@ -1,0 +1,18 @@
+FROM ghcr.io/openai/tunnel-client@sha256:9492674cc8cd7cd3fcd730e9f51172dcfa84e59980796caab10199ed4541a3e5 AS tunnel
+FROM mcr.microsoft.com/devcontainers/python@sha256:9cd733cb27632a0909cfb3499ae053a346d477d4b042edb7f13f27a41f18c553
+WORKDIR /relay
+COPY --from=tunnel /usr/bin/tunnel-client /usr/local/bin/tunnel-client
+COPY staged/event_relay ./event_relay
+COPY staged/wheels /fixture-wheels
+COPY staged/authplane-linux-cp314.lock /fixture-wheels/requirements.lock
+COPY staged/authserver_0.2.4_linux_amd64.tar.gz /tmp/authplane.tar.gz
+COPY staged/tunnel-LICENSE /usr/local/share/licenses/tunnel-client/LICENSE
+RUN set -eu; mkdir -p /opt/authplane /opt/jose; \
+    printf '%s  %s\n' 35eb96366fef2bb5533b426550aad04277853dbbcff9576be7832358d197c795 /tmp/authplane.tar.gz | sha256sum -c; \
+    tar -xzf /tmp/authplane.tar.gz -C /opt/authplane authserver LICENSE; \
+    rm /tmp/authplane.tar.gz; \
+    python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: --require-hashes --find-links /fixture-wheels --target /opt/jose -r /fixture-wheels/requirements.lock
+COPY run.py edge.py /relay/
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/jose
+USER vscode
+ENTRYPOINT ["python", "/relay/run.py"]

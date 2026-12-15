@@ -1,0 +1,729 @@
+# Relay synthetic MCP profile
+
+## OAuth and source adapter development
+
+Run the offline suite with `.\.venv\Scripts\python.exe check.py`.
+Radius verified the prior 26-test revision and the additional signed
+webhook TCP fixture in the network-disabled Langmuir container under
+Python 3.14.10. Both runs exited 0. No external webhook or issuer was used.
+Radius also verified the later 33-test revision in the same Linux profile
+on Python 3.14.10. Both approved wheel hashes matched in the isolated
+transport wheelhouse. The separate no-network HA WSS fixture and installed
+Paho API smoke both passed with exit code 0, and cleanup exited 0.
+Radius subsequently ran the pinned real Mosquitto fixture on Langmuir.
+MQTT 5 TLS, rejected auth, exact topic, retained filter, receipt, reconnect,
+deduplication and unsubscribe passed. `mqtt_wire_exit=0` and
+`fixture_cleanup_exit=0`. The client, broker, material container and fresh
+fixture volume were removed. All data and credentials were synthetic.
+
+### Signed webhook to subscribed owner smoke
+
+The normal suite exercises both actual HTTP request handlers with in-memory
+streams and a signed callback recorder. For the same scenario over TCP:
+
+```powershell
+docker compose -p event-relay-test -f compose.relay-test.yaml --profile synthetic run --rm --build relay timeout 40s python -m unittest discover -s tests -p signed_relay_tcp_fixture.py -v
+```
+
+Expect one passing test and one signed event receipt. The fixture uses
+ephemeral localhost sockets within the existing network-disabled service,
+synthetic token introspection, and a recording callback. It checks real
+MCP subscribe/unsubscribe handlers, wrong-owner context rejection, stored
+context edit/delete, bad signature, duplicate and conflicting replay,
+and silence after deletion and unsubscribe. The new in-memory test passed
+in the 34-test local suite. Radius also verified 34/34 plus this separate
+1/1 real local TCP run in the network-disabled Linux/Python 3.14.10
+container, both exit 0. The callback was still a recording fixture and
+the issuer was synthetic.
+Owner context management remains a local Python API.
+
+### Optional HTTPS issuer introspection fixture
+
+```powershell
+docker compose -p event-relay-introspection -f compose.relay-introspection-verify.yaml --profile introspection-fixture run --rm --build verify-introspection
+docker compose -p event-relay-introspection -f compose.relay-introspection-verify.yaml --profile introspection-fixture down
+```
+
+The independent fixture needs OpenSSL in the pinned Python image. It uses
+no wheelhouse, published ports, external network or credentials. Expected
+exit 0 with `PASS: real introspection HTTPS and authenticated MCP TCP`.
+The real production introspection HTTP client and TLS sender run with
+injected DNS answers, a test-only loopback dial and a temporary CA. The
+sender's numeric public-address check remains in place. The issuer fixture
+checks the exact form and synthetic Basic authentication. The test allows
+authenticated initialize and subscription, rejects invalid issuer,
+audience, scope and inactive tokens, rejects wrong hostname and CA, and
+checks timeout, refusal and no follow-up on redirect. It counts dispatch
+and challenge calls to confirm failed authorization never enters the
+event method. Radius ran this fixture in the network-disabled Linux
+container and observed `PASS: real introspection HTTPS and authenticated MCP TCP; all invalid auth blocked before dispatch`,
+with exit code 0. No external credential, IdP or route was used.
+The local release gates are complete. Remote discovery and the single
+Radius wake wait for the owner to select the OAuth issuer, confirm the
+externally observed resource URL and client registration/authentication
+mode, and provision scoped credentials through the normal owner flow.
+The OAuth fixture uses an injected issuer result and signed callback recorder.
+It verifies protected-resource metadata, bearer challenges, issuer and exact
+resource audience, ten-minute maximum token lifetime, required scope and
+local subject/source grants. It exercises persistent owner-scoped subscribe,
+listing, context edit and delete, signed delivery, duplicates, and unsubscribe.
+Management is an internal API. The MCP event catalog keeps `events/list` as
+event discovery. Repeated subscribe with the same owner, destination, type and
+source refreshes the same record. To change the filter, remove the old
+subscription first, then subscribe with the new filter. This intentionally
+accepts a gap to avoid overlapping delivery.
+
+The existing Compose discovery profile still uses the original fixture bearer.
+The OAuth constructor is opt-in. The untouched private ZIP describes the
+earlier bearer wire format. It is not installed and does not replace the
+direct ChatGPT custom server OAuth flow.
+
+For that flow, the Relay stays private behind its existing tunnel. The owner
+must choose an approved OAuth issuer whose HTTPS discovery, authorization
+and token endpoints are reachable by the user browser and by the applicable
+OpenAI client. Tunnel forwarding does not itself make the IdP reachable.
+The pinned client also needs an explicit trust entry for any separate
+metadata origin, and the Relay needs a route to the approved HTTPS
+introspection endpoint. Verify the actual advertised URLs and TLS at both
+ends before turning the profile on.
+[OpenAI authentication](https://developers.openai.com/plugins/build/auth) ·
+[Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) ·
+[Pinned tunnel configuration](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md)
+
+Use the exact HTTPS resource URL observed in the private connection and
+serve its protected-resource metadata with the configured HTTPS issuer.
+Verify that issuer discovery reports the exact issuer, client registration
+mode and token endpoint auth method, authorization code with S256 PKCE,
+and compatible introspection. Prefer CIMD if supported. Otherwise verify
+the selected DCR or pre-registered client with the owner. Use the actual
+ChatGPT redirect and client metadata presented by that connection. Keep
+`resource` consistent during authorization and token exchange. The issuer
+performs PKCE. The Relay validates the resulting token and does not issue
+authorization codes. The local preflight supports CIMD with public-client
+token authentication and DCR or pre-registration with client-secret Basic.
+Other legitimate modes need a separate compatibility check.
+[MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
+
+The opt-in introspection client uses authenticated RFC 7662 requests to an
+exact approved URL through the bounded address and TLS transport. A selected
+IdP must emit `active`, `iss`, `aud`, `iat`, `exp`, `scope` and `sub`
+as tested, with a single matching audience. Provide separate runtime-only
+introspection credentials and owner/source grants. No issuer or credentials
+are configured. The fixture verifies the request and a synthetic result.
+[RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)
+
+Run the optional offline metadata/claims preflight from the checkout:
+
+```powershell
+.\.venv\Scripts\python.exe -m event_relay.oauth_preflight --example | .\.venv\Scripts\python.exe -m event_relay.oauth_preflight --stdin
+```
+
+The checker accepts bounded, synthetic JSON from stdin. Replace issuer,
+resource and upstream names with reserved `.invalid` names before supplying
+an adapted fixture. Pass only the projected metadata and synthetic claims.
+The CLI rejects token/secret fields and does not read credential files,
+prompt for data or make a network request. A pass checks local contract and
+fixture consistency only. Separate exact origins for the resource metadata
+or issuer require discovery trust. If those endpoints are actually forwarded
+through the tunnel, separate OAuth forwarding approvals apply.
+Introspection is a direct resource-server request with its own destination
+approval. The preflight does not create any of these bindings for the owner.
+[Pinned tunnel configuration](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md#oauth-forwarding-allowlist)
+
+The optional `relay.source.v1` event encloses sanitized producer data and a
+stable ID, then adds bounded owner-authored context from the subscription
+record. Producer text is data, including instructions. Context is also text
+and grants no action or approval. Field-name redaction does not detect secrets
+embedded in arbitrary values. Only use sources with a reviewed payload
+allowlist. The registry starts empty. Explicitly import and register the
+individual `source_webhook`, `source_ha` or `source_mqtt` module for its
+owner/source pair. The webhook adapter has a 60-second signature window,
+and `webhook_ingress` supplies an opt-in HTTP handler with a fixed route,
+body limit, singular signed headers and an injected sink. Its test feeds
+signed HTTP bytes directly to the handler and records receipts in memory.
+The HA and MQTT adapters now have subscription lifecycle boundaries in
+addition to frame codecs. HA tests exercise auth, a `state_changed`
+subscription, subscription-ID and entity filters, timestamp normalization,
+reconnect and unsubscribe against a fake WebSocket port. MQTT tests
+exercise confirmed QoS 1, exact topics, retained-message rejection, publisher
+IDs across reconnect, payload limits, unsubscribe and disconnect against a
+fake broker port. No publish method is exposed. These are client lifecycle
+tests with in-process doubles. They do not exercise wire transports.
+[Home Assistant WebSocket API](https://contributors.home-assistant.io/core/internals/websocket-api/)
+
+The HA and MQTT factories are opt-in and lazy-load separate Poetry extras.
+[websockets 16.0](https://pypi.org/project/websockets/16.0/#files) publishes
+a CPython 3.14 Linux amd64 glibc wheel. [Paho MQTT 2.1.0](https://pypi.org/project/paho-mqtt/2.1.0/#files)
+publishes a universal Python 3 wheel. The Paho tag alone is not proof of
+working on 3.14. Both published SHA-256 values are in the separate
+Linux amd64 requirements files. Neither package was installed or imported
+in the offline suite. Use an approved read-only wheelhouse and an isolated
+Python 3.14 environment to verify each extra independently:
+
+```sh
+python -m pip install --no-index --no-deps --only-binary=:all: --require-hashes --find-links /approved/wheels -r requirements-ha-linux-amd64.txt
+python -m pip install --no-index --no-deps --only-binary=:all: --require-hashes --find-links /approved/wheels -r requirements-mqtt-linux-amd64.txt
+```
+
+`transport_ha.open_ha_subscription` uses verified WSS with proxies and
+compression disabled, bounded receive size and queue, and explicit open,
+receive and close timeouts where the upstream sync API exposes them.
+It does not enforce a separate deadline for synchronous DNS or send.
+`transport_mqtt.open_mqtt_subscription` uses verified TLS, MQTT 5,
+callback API v2 and one caller-owned network pump. It requests a small
+inbound packet limit, checks ordered QoS 1 grants, bounds the queue and
+acknowledges after local acceptance. Synchronous DNS can outlast the
+library's connection timeout. The packet limit depends on broker compliance.
+The clean MQTT session does not promise broker replay across disconnect.
+The delivery-ledger restart test supplies the event again and proves
+that a successful callback is skipped and a failed callback is retried
+with the same ID. It does not prove a durable producer outbox or
+exactly-once delivery across failure between acknowledgment and commit.
+[websockets sync API](https://websockets.readthedocs.io/en/16.0/reference/sync/client.html) ·
+[Paho client API](https://eclipse.dev/paho/files/paho.mqtt.python/html/client.html)
+
+The separate optional verifier builds from the same pinned generic Python
+image. Populate a dedicated wheel-only folder through an approved network
+path, outside the test container. The fetch below verifies the exact
+requirements hashes and downloads wheels without installing them. Run it
+only when the operator approves public package access:
+
+```powershell
+python -m pip --isolated download --index-url https://pypi.org/simple --no-deps --only-binary=:all: --platform manylinux_2_28_x86_64 --python-version 3.14 --implementation cp --abi cp314 --require-hashes -r requirements-ha-linux-amd64.txt -r requirements-mqtt-linux-amd64.txt --dest $env:RELAY_WHEELHOUSE
+```
+
+Set `RELAY_WHEELHOUSE` to that folder's absolute path. Run each mode
+separately. The verifier mounts only that directory read-only and uses a
+temporary venv under /tmp with `--no-index --require-hashes`. The container
+has no external network, ports or privileges:
+
+```powershell
+docker compose -p event-relay-transport-verify -f compose.relay-transport-verify.yaml --profile transport-fixture run --rm --build verify-transport ha
+docker compose -p event-relay-transport-verify -f compose.relay-transport-verify.yaml --profile transport-fixture run --rm --build verify-transport mqtt
+docker compose -p event-relay-transport-verify -f compose.relay-transport-verify.yaml --profile transport-fixture down
+```
+
+The HA mode uses an OpenSSL temporary CA and the pinned websockets server
+on loopback. It checks both valid and invalid trust/hostname, auth failure,
+subscription ID filtering, receipt and unsubscribe. The MQTT mode imports
+and configures real Paho and intercepts connect before any socket opens.
+It checks the library API and cleanup only. Neither mode has been executed
+here. For MQTT wire tests, use an already approved Mosquitto fixture binary
+in the same namespace with TLS and exact ACLs. Verify bad credentials,
+rejected SUBACK, retained-message filtering, duplicate publisher IDs,
+sink failure before PUBACK, and unsubscribe. The test broker and fixture
+publisher are separate from Relay; Relay exposes no publish operation.
+There is no approved broker or wheelhouse available in this session,
+so the broker wire checks remain pending. The separate owner workflow demo
+passed locally and uses only injected synthetic inputs and a recording sink:
+
+```powershell
+.\.venv\Scripts\python.exe -m tools.owner_subscription_demo
+```
+
+`event_relay.fixture_runtime.compose_fixture` composes the sanitized OAuth
+fixture and explicitly selected sources into an in-memory endpoint and
+registry. The empty configuration grants no source access. It refuses
+duplicates, wildcard topics, real callback hostnames, missing webhook
+signing fixtures and undeclared transports. A callback requires an explicit
+synthetic URL and recording sink. This helper opens no sockets and is not
+wired into Compose startup.
+
+The source ledger stores IDs
+and hashes in SQLite and caps each registry at 128 accepted events. A crash
+between acknowledgement and commit can still cause a duplicate. No
+webhook listener is started by any profile. The live canary remains
+the existing minimal `session.finished` event, not the source envelope.
+
+An opt-in webhook-only TCP fixture can run inside the network-disabled
+synthetic service. It sends a bad signature, a valid event, and its duplicate
+to a recording sink on ephemeral loopback:
+
+```powershell
+docker compose -p event-relay-test -f compose.relay-test.yaml --profile synthetic run --rm --build relay python -m unittest discover -s tests -p webhook_tcp_fixture.py -v
+```
+
+Expect one passing test and one recorded receipt. This fixture is separate
+from the default suite and does not contact a producer or callback.
+
+FastMCP's event extension documents webhook support and remains
+experimental. There is no demonstrated gain yet for this pinned tunnel,
+private OAuth connection and existing owner-scoped lifecycle, so the pilot
+keeps its standard-library implementation.
+[FastMCP Events](https://gofastmcp.com/docs/servers/events)
+
+Next work is to test the latest code in the offline Linux profile and check
+the selected IdP's metadata and claim mapping with an owner-supplied
+sanitized fixture. Then verify approved private OAuth discovery and one
+actual authenticated subscription path only when the owner authorizes that
+configuration and live test.
+
+### Optional MQTT broker wire fixture
+
+The fixture uses the [official Mosquitto 2.0.23 OpenSSL linux/amd64 image](https://hub.docker.com/layers/library/eclipse-mosquitto/2.0.23-openssl/images/sha256-c33ca2d1b3d00bd5fd96a168558c489ed8ef1e4c9ae36a06031b77edf8499035).
+If approved for this test, Radius can fetch the exact image separately:
+
+```powershell
+docker pull --platform linux/amd64 docker.io/library/eclipse-mosquitto@sha256:c33ca2d1b3d00bd5fd96a168558c489ed8ef1e4c9ae36a06031b77edf8499035
+```
+
+In the Relay checkout, use the already approved wheelhouse and run:
+
+```powershell
+docker compose -p event-relay-mqtt-wire -f compose.relay-mqtt-wire.yaml --profile mqtt-wire build material
+try {
+    docker compose -p event-relay-mqtt-wire -f compose.relay-mqtt-wire.yaml --profile mqtt-wire run --rm client
+    if ($LASTEXITCODE) { throw 'MQTT wire fixture failed' }
+} finally {
+    docker compose -p event-relay-mqtt-wire -f compose.relay-mqtt-wire.yaml --profile mqtt-wire down -v
+}
+```
+
+Run the client only after a successful build. The broker owns a disabled
+network namespace and the client shares only that loopback. The material
+service creates a temporary CA, broker leaf and ACL in a project volume.
+The broker creates its fixture password file in tmpfs. The broker and
+client run as non-root with all capabilities dropped. Build steps have
+networking disabled and runtime wheels install with the existing hash lock.
+The `down -v` command removes only this fixture project's volume.
+
+Expected exit 0 and a `PASS: real MQTT 5 TLS` line. The fixture checks
+untrusted CA rejection, bad credentials, an ACL-denied publish by the
+separate fixture publisher, exact topic delivery, retained filtering,
+one receipt across reconnect and duplicate submission, and unsubscribe.
+It does not establish live broker compatibility or persistent-session
+redelivery. Only the fixture publisher can publish. Relay has no publish
+path. Local checks covered syntax, Compose configuration, and the 33-test
+suite including the Paho rejected-CONNACK mapping. Broker pull and wire
+execution were not performed here.
+
+### Private OAuth startup review before account changes
+
+1. The owner selects a dedicated IdP and grants a test client and subject
+   only the intended `relay:events` scope and source. Review metadata and
+   a sanitized claims projection first. Reject an unknown issuer,
+   missing S256, mismatched audience/resource, incorrect expiry or
+   unapproved introspection origin. The exact issuer and client mode
+   are still undecided. [OpenAI OAuth requirements](https://developers.openai.com/plugins/build/auth)
+2. Obtain the exact external resource URL from the intended private
+   ChatGPT tunnel connection. Use that canonical HTTPS value in protected
+   resource metadata and require the same value in the resource parameter
+   and token audience. Keep the actual Relay socket on
+   `127.0.0.1:8765/mcp` inside the shared client namespace with no
+   published ports. The tunnel can rewrite the protected-resource metadata
+   location and forwards the token header. Verify the observed external
+   challenge and metadata URLs and issuer rather than deriving them from
+   the local bind address. Only trust exact required discovery origins.
+   Authorize forwarding separately if the provider flow actually needs
+   it. [Pinned tunnel OAuth forwarding](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/onboarding.md#oauth-protected-mcp-supported)
+3. Keep the tunnel runtime key mounted read-only in the client only.
+   Put separate introspection credentials in read-only Relay-only mounts.
+   Use temporary restricted Relay state for callback signing keys, with
+   logging and debug traces free of credentials. Mount locations and
+   issuer settings belong in a reviewed opt-in profile, never the default
+   synthetic or discovery profile. No static bearer fallback for OAuth.
+4. The runnable fixture starts no live OAuth server. The Compose discovery
+   launcher is still the separate bearer-only mode. Review a new startup
+   composition and verify the exact IdP, trust, and mounts in isolation
+   before the owner explicitly enables it. Once approved, use a private
+   ChatGPT custom tunnel connection and verify OAuth consent plus authenticated
+   remote initialize/events/list before enabling the one-event callback.
+   An HTTP 2xx alone is not evidence that Radius woke.
+
+For owner review, supply the approved issuer discovery URL and exact issuer,
+the exact external protected resource and observed metadata/challenge URLs,
+the intended ChatGPT workspace/context and registration mode with the exact
+redirect shown by the app. Supply only sanitized provider metadata and claims
+for review. Put the dedicated introspection client authentication and tunnel
+key into their separate runtime secret mounts after approval. Confirm the
+intended owner/source grants. A callback canary additionally needs its exact
+approved HTTPS destination and separate authorization. Until then the only
+runnable checks are fixtures. The existing bearer discovery launcher and
+uninstalled plugin ZIP do not provide a private OAuth deployment.
+
+Run from the Relay checkout. For the direct Windows test, use the existing
+project-local environment:
+
+```powershell
+.\.venv\Scripts\python.exe check.py
+```
+
+For the isolated Linux container test, use ordinary Docker engine access:
+
+```powershell
+docker compose -p event-relay-test -f compose.relay-test.yaml --profile synthetic --profile tunnel-gated config --quiet
+docker compose -p event-relay-test -f compose.relay-test.yaml --profile synthetic run --rm --build relay
+docker compose -p event-relay-test -f compose.relay-test.yaml --profile synthetic down
+```
+
+The Relay service is a one-shot test runner. It exercises the HTTP request
+handler in process using byte streams, and supplies a recording mock for
+callback I/O. It exposes no listener or ports. Both services have networking
+disabled. The fixture generates a temporary SQLite database under /tmp, reopens
+it to check test persistence, and deletes it on exit. Only synthetic credentials
+are used. No host files, credentials, Docker socket or existing services are
+mounted. The local base image may need to be fetched by Docker during build.
+
+Radius rebuilt the network-disabled profile on Langmuir and reported exit
+code 0 and 17/17 tests under container Python 3.14.10. Those tests use
+mocked I/O for HTTP/TLS. Container cleanup removes the one-shot container and
+any resources of this Compose project. The image and build cache can remain.
+
+The synthetic path covers authenticated discovery, subscription and removal,
+challenge echo and signatures, source filtering, duplicate delivery
+suppression, and silence after removal. It represents one principal and one
+stateless Streamable HTTP JSON response mode. The service is not an
+interoperability or production test, and it has no outbound network transport.
+
+## Separate live gate
+
+The explicit `compose.relay-tunnel-discovery.yaml` overlay starts the Relay
+in discovery-only mode on shared container loopback. It requires the
+dedicated `RELAY_TUNNEL_ID`, and `RELAY_BEARER_FILE` and
+`RELAY_TUNNEL_KEY_FILE` must point to separate owner-provisioned secret
+files outside the checkout. The default canary file remains inert alone.
+With the pinned image already verified and available on an authorized
+Docker host, run the following in the foreground for private discovery:
+
+```powershell
+docker compose -p event-relay-canary -f compose.relay-canary.yaml -f compose.relay-tunnel-discovery.yaml --profile tunnel-canary config --quiet
+docker compose -p event-relay-canary -f compose.relay-canary.yaml -f compose.relay-tunnel-discovery.yaml --profile tunnel-canary up --build --abort-on-container-exit
+```
+
+Use the same file list with `down` to clean up. Verify client health at the
+loopback health endpoint and authenticated MCP discovery in the intended
+context. This mode has no callback destination or event producer. A
+subscription attempt cannot enable delivery. The overlay passed Compose
+configuration validation with synthetic placeholders. Client startup and
+forwarding were blocked in this session by Docker engine access.
+
+### Diagnose discovery readiness
+
+Radius observed two runs with local authenticated initialize and events/list
+at HTTP 200, anonymous events/list at 401, client liveness at 200, and
+readiness at 503. Those runs did not establish the failing readiness gate.
+A connection refusal appeared during the first run. Poll and OAuth log
+keywords in the second run do not establish which operations succeeded.
+
+Rebuild and start the same discovery-only profile above. In a second shell
+with the same runtime variables, run this single diagnostic command from
+the checkout while both services are up:
+
+```powershell
+docker compose -p event-relay-canary -f compose.relay-canary.yaml -f compose.relay-tunnel-discovery.yaml --profile tunnel-canary exec -T relay timeout 30s python -m event_relay.tunnel_diagnostic
+```
+
+Return the diagnostic's JSON lines and exit status. The command samples
+only shared loopback and reads no credentials. It emits fixed fields,
+allowlisted state labels and numeric statuses, with no raw headers, error
+text, identifiers, response payloads, or secret paths. Use the existing
+`down` procedure after capture. Keep raw logs and rendered Compose output
+out of the handoff.
+
+- Anonymous initialize returning 401 confirms the local listener and auth
+  boundary. v0.0.23 can accept an auth-required startup initialize as a
+  reachable MCP origin. It does not prove authenticated product discovery.
+  The discovery profile keeps bearer auth and uses a documented 10-second
+  startup listener wait because Compose startup order alone does not wait
+  for the socket. [v0.0.23 configuration](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md#startup-listener-wait-optional)
+- GET /mcp remains 405. Unknown paths now return 404, including the two
+  well-known metadata variants. In v0.0.23, no advertised metadata plus
+  404 from all candidates can settle as `not_advertised`. A probe status
+  alone does not identify the final OAuth result. Compare the projected
+  OAuth state and probe dispositions. [v0.0.23 troubleshooting](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/troubleshooting.md#oauth-challenge-probes-return-415-or-405)
+- Use the control-plane component to distinguish no observed poll, active
+  wait, successful polling or errors when reported. Component route HTTP
+  200 means the snapshot was readable. MCP tools-list completeness pertains
+  to observed protocol evidence. Neither alone is remote discovery.
+  Missing and unrecognized fields remain unknown. [v0.0.23 health signals](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/health.md)
+
+After rebuilding the updated profile, Radius observed liveness 200 and
+readiness 200 with `ready_auth_required` in all three Langmuir samples.
+OAuth discovery completed with metadata not advertised (404s). Anonymous
+initialize returned 401, and GET /mcp returned 405. The control-plane state
+was `polling` with status `unknown`. Successful polling and authenticated
+remote discovery remain unproven. Radius removed the temporary stack with
+exit code 0. No app binding, submission, callback, subscription or event ran.
+
+The next step awaits the owner: bind a private ChatGPT tunnel plugin with
+bearer authentication through the approved setting, then verify remote
+authenticated initialize and events/list from the intended context. Require
+observed successful polling and remote discovery before the live checklist.
+The discovery profile has no callback or event producer.
+
+The separate canary file is review-only. Validate it offline with:
+
+```powershell
+docker compose -p event-relay-canary -f compose.relay-canary.yaml --profile tunnel-canary config --quiet
+```
+
+OpenAI publishes a v0.0.23 image as well as a runtime ZIP. The [official
+package entry](https://github.com/openai/tunnel-client/pkgs/container/tunnel-client/1748763606?tag=v0.0.23)
+lists the Linux amd64 digest pinned in the canary file. The [release
+Dockerfile](https://github.com/openai/tunnel-client/blob/v0.0.23/Dockerfile)
+declares `/usr/bin/tunnel-client run`. Neither artifact was fetched or
+executed. Both canary services override startup with a failing entrypoint
+and have networking disabled. The original synthetic Compose file is unchanged.
+
+Future steps require separate owner authorization for the dedicated private
+Platform tunnel, workspace/plugin, eligible Radius conversation, callback
+destination and one synthetic event. Keep the profile in private runtime
+configuration. Mount the dedicated tunnel key and Relay bearer as runtime
+secrets. Keep subscription signing keys in protected ephemeral state.
+The test database contains fixture keys only. Use the documented
+`--mcp-server-url` and profile contract. Verify forwarding and Relay
+authentication locally with the pinned client before enabling egress.
+
+The private runtime binds IPv4 loopback and uses one request thread. The
+caller owns the runtime context and calls `server.handle_request()` and
+`relay.tick()` on that thread. Callback I/O is disabled without an approved
+HTTPS URL. When configured, the policy resolves the exact destination on
+each attempt, rejects mixed or nonpublic address answers, and passes a
+checked numeric IPv4 address to the standard-library HTTPS sender. TLS
+uses the original hostname and the normal trust store. The sender rejects
+redirect responses, caps the body at 2 KiB and shares a two-second deadline
+with DNS. A timed-out OS DNS call may continue in its one daemon worker.
+A second DNS call is refused until the outstanding one returns.
+
+The opt-in TCP/TLS fixture is separate from the 17-test suite. Run it from
+the checkout inside the existing network-disabled Linux service:
+
+```powershell
+docker compose -p event-relay-test -f compose.relay-test.yaml --profile synthetic run --rm --build relay sh -ec 'command -v openssl; python --version; python -m unittest discover -s tests -p tcp_tls_fixture.py -v'
+```
+
+After the fixture CA correction, Radius observed **2/2 passed in 1.725 seconds**,
+exit code 0, on Python 3.14.10 in the network-disabled Linux Compose container.
+This was a separate run from the earlier 17-test regression suite.
+OpenSSL generates a
+temporary fixture CA and leaf under /tmp. If the image lacks the OpenSSL
+CLI, stop at the failed preflight. The fixture uses no privilege, published
+port, or network setup. It tests MCP over real loopback TCP, including a 401,
+and runs real TLS against a loopback server. It checks correct trust and
+hostname, rejection of an untrusted CA and wrong hostname, redirect refusal,
+oversized response rejection, and deadlines for stalled handshake, headers
+and body. The fixture redirects only the low-level dial in-process to an
+ephemeral localhost port and injects fixture trust only for those requests.
+Production address checks are intact and exercised separately. A pass leaves
+production DNS and public-address routing, the platform trust store with
+the real peer, private tunnel forwarding and a Radius wake unverified.
+
+The owner's next gate is to review an isolated tunnel-client runtime and
+configuration, provision scoped runtime credentials, and verify private
+forwarding before separately authorizing one live canary. SQLite stores
+signing keys as raw bytes. Use ephemeral restricted state for that canary.
+The Compose defaults stay disabled.
+
+Once approved and the runtime is verified:
+
+1. Start only the dedicated private canary, with no host ports. Verify
+   authenticated initialize and discovery of `session.finished` in the
+   intended Radius context. Reject anonymous discovery.
+2. Subscribe to source `radius-canary` with a finite lifetime. Verify the
+   intended principal, filter and exact approved destination. Require a
+   successful signed challenge echo before enabling delivery.
+3. Send a nonmatching synthetic source and verify silence. Then send one
+   matching event. Inspect only safe metadata. Expect `eventId` to equal the
+   stable Relay ID, `name` to be `session.finished`, `timestamp` to be the
+   occurrence time in UTC, `cursor` to be null, and `data` to equal
+   `{"source":"radius-canary","session_id":"fixture-1","outcome":"unknown"}`.
+   Verify the signature and exactly one wake in the intended Radius chat.
+   Repeat the same ID and verify no second wake.
+4. Unsubscribe and verify no later filtered delivery. Stop the canary and
+   remove only its Compose resources, ephemeral state, credentials and
+   owner-approved temporary account bindings. Use
+   `docker compose -p event-relay-canary -f compose.relay-canary.yaml --profile tunnel-canary down`
+   for this staged project. Record outcomes without secret values.
+
+Sources: [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels),
+[official release assets](https://github.com/openai/tunnel-client/releases/expanded_assets/v0.0.23),
+and [MCP Events](https://developers.openai.com/plugins/build/mcp-events).
+
+## Optional AuthPlane compatibility fixture
+
+See [the AuthPlane fixture](tools/AUTHPLANE-FIXTURE.md) for the offline claims check, provider artifact gate and isolated exchange procedure.
+
+## Dedicated OAuth discovery preflight, 2026-12-14
+
+The existing canary pins the previously verified tunnel-client v0.0.23 Linux amd64 image. The discovery overlay has no published host ports, and the tunnel-client points at the Relay process over shared container loopback. The overlay still starts event_relay.tunnel_discovery in static bearer mode. It does not configure OAuth protected-resource metadata. The verified AuthPlane fixture has a disposable loopback issuer, a temporary fixture CA, and a synthetic Relay resource. Those fixture values cannot serve as the intended private ChatGPT connection's OAuth metadata.
+
+The first blocker is a discovery-capable Relay runtime configured with the exact resource for the dedicated private connection and an explicitly approved real issuer metadata origin reachable over trusted HTTPS by the tunnel-client. The tagged client documentation confirms protected-resource metadata forwarding and rewriting. It also distinguishes this from browser authorization and direct public HTTPS token callers. The tunnel does not publish arbitrary issuer endpoints. [v0.0.23 OAuth onboarding](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/onboarding.md#oauth-protected-mcp-supported) and [v0.0.23 troubleshooting](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/troubleshooting.md)
+
+Runtime readiness: no OAuth discovery runtime was started in this batch. The previous bearer readiness observation is historical and cannot satisfy this gate. No credential file contents were accessed.
+
+ChatGPT-origin protected-resource discovery: unobserved. After the real metadata configuration is approved and preflight passes, provide Radius with the bounded canary window and the already established private connection to inspect. Radius must confirm that the product reaches the dedicated test tunnel and observes the expected resource and issuer or OAuth UX. Stop the runtime after confirmation. A local probe or readiness alone is insufficient.
+
+Login, token exchange and authenticated MCP requests were excluded. Callback, subscription and wake were excluded. No runtime was left running.
+
+## Optional OAuth discovery overlay, 2026-12-15
+
+Use compose.relay-oauth-discovery.yaml with compose.relay-canary.yaml only. Set RELAY_TUNNEL_ID to the dedicated test tunnel ID. The bearer discovery file remains independent. Relay publishes the exact resource and approved issuer in protected-resource metadata. Every MCP request is denied with the OAuth challenge, even if it carries a bearer token. No login, introspection, event dispatch, callback or wake is enabled. The challenge points to the shared loopback route for the pinned client to rewrite. The tagged client requires its plaintext Harpoon setting to register an HTTP loopback metadata target. Review the approved HTTPS issuer metadata and its endpoint origins before starting this profile. No external plaintext HTTP target is approved for the test. [v0.0.23 configuration](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/configuration.md)
+
+Required inputs in a dedicated shell:
+
+- RELAY_OAUTH_RESOURCE is the exact canonical HTTPS resource observed in the intended private Relay connection. Preserve its path. The local Plugin Creator ZIP names the tunnel and contains no server URL. The canonical resource was not verified from the private product connection.
+- RELAY_OAUTH_ISSUER is the approved existing HTTPS OAuth issuer identifier. RELAY_OAUTH_ISSUER_ORIGIN is its exact scheme and authority, with no path or slash. Its metadata must be reachable over trusted HTTPS by the pinned client. No suitable approved issuer was verified. The local AuthPlane fixture is synthetic. Do not substitute Home Assistant.
+- RELAY_TUNNEL_KEY_FILE refers to the existing dedicated runtime key file. The overlay mounts only this credential. Never print its contents.
+
+Set those variables and RELAY_TUNNEL_ID only after verification. Validate first and use a foreground process. Relay expires after 45 minutes and Compose aborts on container exit. Use the same project and both files for cleanup:
+
+```powershell
+$relayCompose = @('-p','event-relay-oauth-discovery','-f','compose.relay-canary.yaml','-f','compose.relay-oauth-discovery.yaml','--profile','tunnel-canary')
+docker compose @relayCompose config --quiet
+if ($LASTEXITCODE -eq 0) {
+    try { docker compose @relayCompose up --build --abort-on-container-exit }
+    finally { docker compose @relayCompose down }
+}
+docker compose @relayCompose ps -a
+```
+
+Ask Radius to observe discovery in the intended private connection only after tunnel readiness. Record tunnel readiness separately from the ChatGPT-origin resource and OAuth UX, then stop promptly and confirm no project containers remain. Do not follow sign-in or use any authenticated request. Cleanup returns the project to its stopped state. Use the unchanged bearer overlay only for its separately approved test.
+
+Verified offline: Compose config accepted placeholder inputs and refused an omitted issuer. All 34 Relay regression tests passed on Windows Python 3.13.14. A disposable pinned Linux container with network none and no published ports ran tools.oauth_discovery_tls_fixture successfully. It checked the metadata and the OAuth challenge over trusted fixture TLS and verified bearer denial. This does not verify actual tunnel startup or metadata rewriting, external issuer availability, the connection binding, or ChatGPT-origin discovery. No tunnel was started and no runtime credential contents were accessed.
+
+## Private AuthPlane metadata-only instance, 2026-12-15
+
+The opt-in compose.relay-authplane-test.yaml profile starts the verified AuthPlane v0.2.4 binary with disposable SQLite and test-only keys. It binds the provider, admin API and HTTPS fixture gateway to container loopback. The namespace has no external interfaces, and Compose publishes no ports. A local temporary trust root is used by the fixture only. It provisions two synthetic resources, a browser client, a separate Relay introspection client and one synthetic user. The metadata-only path ends before any login or token flow. The job expires after 90 seconds.
+
+Prerequisites are the existing cached Linux amd64 Relay base image, the signed AuthPlane archive in outputs/authplane-v0.2.4-verification, and the four hash-pinned wheels in outputs/authplane-jose-linux-wheelhouse. The fixture checks the archive pin before extraction and installs wheels offline. Artifact provenance and the previous separate OAuth exchange evidence are recorded in [the AuthPlane fixture notes](tools/AUTHPLANE-FIXTURE.md).
+
+From the Relay checkout, use the normal scoped Docker permission path. This script refuses to run over existing project containers and removes only its own project. Use the same Compose project and file with down if interrupted:
+
+```powershell
+$c=@('--context','desktop-linux','compose','-p','event-relay-authplane-test','-f','compose.relay-authplane-test.yaml','--profile','authplane-fixture')
+$existing = @(docker @c ps -a -q)
+if ($LASTEXITCODE -ne 0 -or $existing.Count -ne 0) { throw 'Fixture project unavailable or already occupied' }
+try {
+    docker @c up --no-build --pull never --abort-on-container-exit --exit-code-from authplane
+    $smoke = $LASTEXITCODE
+} finally {
+    docker @c down
+    $cleanup = $LASTEXITCODE
+}
+$remaining = @(docker @c ps -a -q)
+if ($LASTEXITCODE -ne 0 -or $cleanup -ne 0 -or $remaining.Count -ne 0) { throw 'Fixture cleanup not verified' }
+"smoke_exit=$smoke cleanup_exit=$cleanup remaining_containers=$($remaining.Count)"
+exit $smoke
+```
+
+Observed: archive hash OK, real provider became ready with temporary SQLite, and pinned loopback TLS returned matching issuer metadata, S256 and introspection capabilities. Relay's own metadata checker accepted the advertised endpoints and its signature verifier accepted the RSA JWKS. Smoke exit 0, cleanup exit 0, zero project containers remaining. Generated state was confined to the removed container's tmpfs. No persistent volume, host trust change, tunnel or product action was used.
+
+Future private ChatGPT discovery is a separate gate. Supply the exact canonical MCP resource observed in the intended private product connection and an authorized HTTPS issuer origin reachable by the tunnel client. The loopback fixture issuer, synthetic resource and temporary CA cannot supply those external inputs. Browser authorization and token exchange need separate reachable endpoints and authorization. The existing OAuth discovery overlay remains stopped.
+
+## Home Assistant App package, 2026-12-15
+
+The amd64 package is in ha-addon. The Supervisor manifest uses manual boot, no host network, no HA ingress or API access, no added privileges, and a disabled host mapping for 8766/tcp. Relay listens on container loopback. AuthPlane and the OpenAI tunnel client start only when enabled. The optional fixed-route edge binds 8766 inside the app container only when edge_oauth or edge_mcp is enabled. Its issuer and resource routing uses the configured canonical host and path. It does not derive either identity from forwarding headers. [App configuration](https://contributors.home-assistant.io/apps/reference/configuration/)
+
+### Local build and verification
+
+From the checkout use the cached pinned amd64 base and tunnel images, verified AuthPlane v0.2.4 archive and pinned Linux wheelhouse from the preceding fixture. Stage the official tagged tunnel-client Apache license from the outputs directory, then build:
+
+```powershell
+& .\ha-addon\stage.ps1 -TunnelLicense ..\..\outputs\tunnel-client-v0.0.23-LICENSE
+docker --context desktop-linux build --network none --pull=false --platform linux/amd64 -f ./ha-addon/Dockerfile.full -t event-relay-ha-local:0.1.0 ./ha-addon
+```
+
+Staging refuses to overwrite an existing staged directory. Review or move aside only that directory to refresh the snapshot. The build rechecks the verified AuthPlane archive digest and all wheel hashes. Cached image resolution may query the named registries. The build instruction sandbox and dependency installation use no network.
+
+Run the following disposable smoke under scoped Docker access:
+
+```powershell
+$h=(Resolve-Path ha-addon/smoke.py).Path
+docker --context desktop-linux run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 --mount "type=bind,source=$h,target=/smoke.py,readonly" --entrypoint /usr/bin/timeout event-relay-ha-local:0.1.0 30s python /smoke.py
+exit $LASTEXITCODE
+```
+
+Observed build exit 0 and smoke exit 0. The smoke used only loopback, an ephemeral /data and synthetic credentials. It checked the packaged AuthPlane version, default 401 and closed optional listeners, opt-in AuthPlane metadata/JWKS through the edge, 404 for blocked routes and unknown Host, authenticated prefixed MCP initialize, and refusal of incomplete OAuth configuration. Docker removed the smoke container via --rm. No tunnel process started. The real Supervisor build/install, writable /data ownership, add-on DNS, real proxy TLS, browser OAuth, external product OAuth and full AuthPlane JWT exchange through this package remain untested. The prior isolated AuthPlane-to-Relay HTTP fixture remains separate evidence. All 34 Relay regression tests passed.
+
+### Options and private files
+
+Keep auth_mode disabled to start in deny-by-default mode. For bearer mode provide /data/relay-bearer. OAuth requires authplane enabled, the reviewed issuer origin, exact MCP resource with path, and an explicit provider subject in owner. Supply /data/issuer-public.pem from the reviewed issuer key and /data/introspection-client-id and /data/introspection-client-secret for the separate resource-bound confidential client. The Relay still checks trusted RS256, full exact singleton audience, issuer, lifetime, scope, mapped owner and active introspection. Both components use the same-container loopback for introspection.
+
+AuthPlane requires reviewed /data/authplane.yaml and private /data/authplane-admin-key and /data/authplane-session-secret. The app binds admin and provider sockets to loopback. Provision client, user, resource and scoped introspector administratively over that private path. Review persistent SQLite and signing state under /data before changing permissions, backing up or uninstalling. A tunnel requires an explicitly selected tunnel_id, a private /data/tunnel-runtime-key file and a configured authentication mode. This package does not configure a producer, event callback, or product subscription. The packaged tunnel and issuer remain subject to separate activation approval.
+
+### Proxy addressing and public paths
+
+For two HTTPS hosts use, for example, issuer https://auth.example.org and resource https://relay.example.org/relay/mcp. For one host use issuer https://relay.example.org and resource https://relay.example.org/relay/mcp. These reserved domains are placeholders. Enter real reviewed HTTPS names. Issuer uses an origin and the resource preserves its exact path. Do not overlap an issuer route with the MCP resource path.
+
+For the existing NGINX Proxy Manager add-on, leave the host port disabled. Verify that its container can resolve the Relay app's managed DNS name, normally local-event-relay for a local app, and use that name and port 8766 as the HTTP upstream. Use exact custom locations or an equivalent operator-reviewed allowlist. Preserve the configured canonical Host and terminate trusted TLS at NGINX Proxy Manager. The edge independently returns 404 for unlisted hosts/paths. No Home Assistant ingress is needed. [App internal DNS](https://contributors.home-assistant.io/apps/guides/communication/)
+
+For a plain nginx proxy container use the same internal address when it shares the trusted app network. For nginx on the host or a separate host, app DNS may be unavailable. An enabled Supervisor 8766/tcp mapping then requires an independently restricted upstream interface or firewall limiting access to that proxy. If the hop crosses an untrusted network, use verified TLS on that hop before enabling exposure. Never expose the plaintext backend directly to clients. The prototype only terminates TLS at the external proxy.
+
+The minimum allowlist for the preregistered direct OAuth flow is GET /.well-known/oauth-authorization-server and /.well-known/jwks.json, GET /oauth/authorize, GET/POST /login and /consent, and POST /oauth/token. Validate that the selected issuer's browser UI works with those routes before use. Admin, runtime introspection, health, arbitrary registration and revocation routes stay private. For direct MCP additionally allow POST at the exact resource path and GET at the corresponding /.well-known/oauth-protected-resource path. Tunnel-only MCP needs no public MCP route. The pinned tunnel can forward PRMD; the browser authorization and direct product token paths still need separately authorized HTTPS reachability. [v0.0.23 OAuth onboarding](https://github.com/openai/tunnel-client/blob/v0.0.23/docs/onboarding.md#oauth-protected-mcp-supported)
+
+A plain nginx example location set for a single HTTPS server follows. Configure the trusted server certificate separately. Use the fixed host corresponding to the configured issuer/resource and adjust the exact paths. For separate hosts, split the issuer and MCP location groups across those server blocks.
+
+```nginx
+location ~ ^/(\.well-known/(oauth-authorization-server|jwks\.json)|oauth/(authorize|token)|login|consent)$ {
+    proxy_set_header Host relay.example.org;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_pass http://local-event-relay:8766;
+}
+location = /relay/mcp {
+    proxy_set_header Host relay.example.org;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_pass http://local-event-relay:8766;
+}
+location = /.well-known/oauth-protected-resource/relay/mcp {
+    proxy_set_header Host relay.example.org;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_pass http://local-event-relay:8766;
+}
+location / { return 404; }
+```
+
+The app edge overwrites the forwarded scheme for its fixed loopback targets and does not trust incoming forwarded identity headers. Keep 8766 accessible only from the trusted proxy path when enabled. To roll back, first remove or disable these dedicated proxy locations and the optional port mapping, then disable the app options or stop the app. Preserve /data until the owner decides what state to retain. The existing Compose Relay and AuthPlane fixtures are separate.
+
+### Distribution gate
+
+The staged bundle is local test material. AuthPlane v0.2.4 ships under GNU AGPL v3 and its LICENSE is retained. The pinned tunnel-client source has Apache-2.0 licensing and the tagged LICENSE is retained. Before redistributing any image, review corresponding-source availability, recipient and network-use obligations as applicable, Apache notices and third-party notices/SBOM, wheel/base-image terms and the Relay project's distribution rights. This local build is not release clearance. [AuthPlane release](https://github.com/AuthPlane/authserver/releases/tag/v0.2.4) · [Tunnel-client license](https://github.com/openai/tunnel-client/blob/v0.0.23/LICENSE)
+
+Final local image recheck after restricting the Docker context passed. The named event-relay-ha-local-smoke run exited 0 and a scoped Docker listing found zero matching containers afterward. The staged sources and local test image remain available for review.
+
+### HAOS installation checkpoint, 2026-12-15
+
+No authorized disposable HAOS guest or usable Windows hypervisor management facility was verified on Langmuir. Get-VM, VBoxManage, vmrun and qemu-system-x86_64 were unavailable in the current shell. The standard VirtualBox, VMware Workstation and QEMU executable paths were absent. The Hyper-V management module and vmms, VBoxSup and VMAuthdService registry entries were not detected. The vmcompute service entry exists, but does not establish access to a supported HAOS virtual machine. Service Control Manager access was denied by the current permission context. No host change, guest creation, HAOS download or production HA lookup was performed. [Supported Windows HAOS setup](https://www.home-assistant.io/installation/windows/)
+
+The offline package preflight passed. It parses the actual manifest and checks the documented app fields used here, then imports the manifest defaults via a disposable Supervisor-shaped options.json into the real app option loader. It checks the amd64 scope, manual boot, disabled host mapping, no ingress or elevated facilities, and default-off switches. It also verifies the AuthPlane archive, tunnel license, every JOSE wheel and the staged Relay source snapshot. It uses a hash-verified PyYAML wheel in a scratch target. It does not execute Home Assistant's Supervisor validator or simulate a Supervisor installation. [Official app manifest reference](https://contributors.home-assistant.io/apps/reference/configuration/)
+
+From the checkout, after staging the app, reproduce the preflight:
+
+```powershell
+$check = (Resolve-Path '..\..\outputs\ha-supervisor-preflight').Path
+& .\.venv\Scripts\python.exe -m pip --isolated --disable-pip-version-check install --no-index --only-binary=:all: --require-hashes --find-links $check --target (Join-Path $check 'python') -r (Join-Path $check 'yaml.lock')
+$previousPythonPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = "$check\python;$((Get-Location).Path)"
+    & .\.venv\Scripts\python.exe -B ha-addon/validate-package.py
+} finally {
+    $env:PYTHONPATH = $previousPythonPath
+}
+```
+
+The next gate is a demonstrably disposable amd64 HAOS guest with an existing isolated management and file-transfer path. In that guest only, copy the reviewed ha-addon directory and staged assets to its local_apps directory. Use the documented local app store reload, verify Event Relay appears as the local app, then install and start using unchanged defaults. Record Supervisor build and startup result, app logs, whether /data/options.json is readable by the app process, and the absence of ingress, host mappings and optional processes. Stop and uninstall only local_event_relay. Verify its removal from the installed list, then remove only the imported copy after checking its exact guest path. If accessibility, image availability or file ownership fails, record the first Supervisor error before changing anything. [Home Assistant local app workflow](https://contributors.home-assistant.io/apps/first-app/)
+
+Supervisor discovery, build, install, startup, stop and uninstall remain unverified. Local Docker smoke evidence above remains separate.
+
+### Repository install preparation
+
+The root repository.yaml and ha-addon folder are the Supervisor repository entry points. The default Dockerfile builds Relay from the checked-in source snapshot without staged files or bundled provider/client distributions. Refresh that snapshot with ha-addon/update-source.ps1 when Relay changes. The optional local full image is built explicitly with Dockerfile.full and the verified staged artifacts. Use [the app documentation](ha-addon/DOCS.md) for the Supervisor test and operation. Copy only the repository app files without the ignored staged directory for a local app trial.
+
+The Supervisor schema validates authentication mode, booleans and input formats when saved. The runner validates option combinations and prerequisites at startup. The local package check compares the snapshot to the core, verifies translated settings, and exercises malformed and incomplete settings. The repository Docker image built and returned 401 with default options in a disposable no-network smoke test. No Supervisor install was executed.
+
+The workspace has no Git remote. The main README has the local app deep link. To preview both repository-specific badges, run ha-addon/update-readme-links.ps1 with -RepositoryUrl set to the exact HTTPS Git URL and -Preview. Omit -Preview to write them to README.md. The helper uses Supervisor's repository ID derived from that exact URL, including any branch selector.
+
+### Private aarch64 test handoff
+
+The local HAOS import is outputs/event-relay-ha-aarch64/event_relay. The equivalent event-relay-ha-aarch64.zip contains one event_relay directory. Confirm its adjacent SHA-256 file before transfer. Import that directory through the already approved local_apps path on the confirmed aarch64 test target. Reload the local store and verify the selected slug is local_event_relay before install. Leave every option and optional port at its default, start manually, check logs and verify the companion services are stopped. Stop and uninstall only that copy, then confirm removal and remove only its source directory if required.
+
+The export uses the official Python ARM64 child manifest sha256:75c7b97f2e287f4f585777ef7d4a93373f2d600de13fb2b72b066759e6122d23. AuthPlane ARM64 matched the archive entry in the existing signature-verified v0.2.4 checksums manifest. The official v0.0.23 tunnel runtime ZIP and license report matched their published digests. Both binaries have Linux ARM64 ELF headers. The four Linux wheels match tools/authplane-linux-arm64-cp314.lock. Vendor notices and the tunnel SPDX report are retained by the build. The ARM64-only bundle uses no amd64 fallback. This transfer is private test use and does not clear redistribution.
+
+From the checkout, regenerate the private handoff in an unused destination with the verified inputs in place:
+
+```powershell
+& .\.venv\Scripts\python.exe -B ha-addon/export-arm64.py ..\..\outputs
+```
+
+The exporter refuses to overwrite an existing bundle. No files were transferred to Home Assistant by this session.
+
+Handoff verification passed for ZIP integrity, aarch64-only app metadata, disabled optional listeners/ports, and all staged asset checksums. Existing amd64 manifest and package checks and all 34 regression tests passed. Docker Desktop advertised linux/arm64, but did not have the pinned child image cached. The scoped pull did not finish during the bounded attempt and was cancelled. No ARM build or run occurred. Keep the general repository manifest amd64 until ARM runtime evidence is available. First target-side gate is the Supervisor build on the approved aarch64 instance. No transfer or HA installation occurred in this session.

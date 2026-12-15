@@ -1,0 +1,7 @@
+schema:
+  version: 1
+  kind: schema.krenzer.space/dotlayers/config/v1
+catalog:
+  roots:
+    - overlays
+compose: overlays/relay/compose.yaml
