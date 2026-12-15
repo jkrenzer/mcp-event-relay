@@ -1,6 +1,6 @@
 # Event Relay test app
 
-Use a disposable amd64 Home Assistant OS instance. For a local test, copy this app folder, including relay-src, to local_apps/ha-addon. Reload the app store, select Event Relay, and choose Install. Alternatively, add the HTTPS Git URL of the repository to the test instance and choose Event Relay from Event Relay Test Apps. Only use the repository once it has been published to a test URL your guest can reach. The Supervisor build may need to pull the digest-pinned base image.
+Use a designated amd64 or aarch64 Home Assistant OS test instance. For a local test, copy this app folder, including relay-src, to local_apps/ha-addon. Reload the app store, select Event Relay, and choose Install. Alternatively, add the HTTPS Git URL of the repository to the test instance and choose Event Relay from Event Relay Test Apps. Only use the repository once it has been published to a test URL your guest can reach. The Supervisor build may need to pull the digest-pinned base image.
 
 ## Safe first start
 
@@ -12,7 +12,7 @@ For a local bearer test, provide a synthetic private /data/relay-bearer file thr
 
 The Configuration tab describes each setting. Supervisor validates basic option shape when saving. The app checks canonical URLs, combinations of options, and runtime prerequisites at startup. Configuration changes require an app restart. Keep credentials out of Options and app logs.
 
-If an optional binary is missing, disable its option and use the repository build for the test. For a configuration or startup error, first restore the safe defaults. Confirm you are using amd64 and that Supervisor provided a readable /data/options.json. The test guest's actual /data ownership and Supervisor lifecycle still need verification.
+If an optional binary is missing, disable its option and use the repository build for the test. For a configuration or startup error, first restore the safe defaults. Confirm you are using amd64 or aarch64 and that Supervisor provided a readable /data/options.json. The test guest's actual /data ownership and Supervisor lifecycle still need verification.
 
 ## Stop and uninstall
 

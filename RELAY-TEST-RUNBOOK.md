@@ -727,3 +727,9 @@ From the checkout, regenerate the private handoff in an unused destination with 
 The exporter refuses to overwrite an existing bundle. No files were transferred to Home Assistant by this session.
 
 Handoff verification passed for ZIP integrity, aarch64-only app metadata, disabled optional listeners/ports, and all staged asset checksums. Existing amd64 manifest and package checks and all 34 regression tests passed. Docker Desktop advertised linux/arm64, but did not have the pinned child image cached. The scoped pull did not finish during the bounded attempt and was cancelled. No ARM build or run occurred. Keep the general repository manifest amd64 until ARM runtime evidence is available. First target-side gate is the Supervisor build on the approved aarch64 instance. No transfer or HA installation occurred in this session.
+
+### aarch64 repository build on relay-app-test
+
+The source-only repository image now advertises amd64 and aarch64. The pinned Python image index was checked at the official registry and contains both Linux manifests. The ARM64 child is sha256:75c7b97f2e287f4f585777ef7d4a93373f2d600de13fb2b72b066759e6122d23. The repository Dockerfile copies only portable Relay source and installs no architecture-specific optional binaries or wheels. The separate private aarch64 full bundle remains independent.
+
+For the approved Giebelrain test, add the exact branch URL https://github.com/jkrenzer/mcp-event-relay.git#relay-app-test through the app store, provided Supervisor can fetch it. Reload the store, verify the branch-specific Event Relay entry offers Install, then install and start manually with unchanged defaults. Confirm no published port, optional edge, AuthPlane or tunnel. Stop and uninstall only the branch app for rollback. The ARM64 base was not cached on Langmuir, so Giebelrain Supervisor build and runtime remain the target-side verification gate.

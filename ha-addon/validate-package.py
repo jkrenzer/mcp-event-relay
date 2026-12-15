@@ -23,7 +23,7 @@ def validate_manifest():
     for field in ("name", "description", "slug", "version"):
         assert isinstance(data[field], str) and data[field], field
     assert re.fullmatch(r"[a-z0-9_]+", data["slug"])
-    assert data["arch"] == ["amd64"]
+    assert data["arch"] == ["amd64", "aarch64"]
     assert data["startup"] == "application" and data["boot"] == "manual"
     assert data["host_network"] is False and data["ingress"] is False
     assert data["ports"] == {"8766/tcp": None}
