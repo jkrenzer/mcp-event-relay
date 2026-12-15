@@ -47,7 +47,8 @@ def options():
     data = json.loads(read_bounded(DATA / "options.json", LIMIT), object_pairs_hook=unique_object)
     modes = {"auth_mode": "disabled", "authplane": False, "tunnel": False,
              "edge_oauth": False, "edge_mcp": False, "resource": "", "issuer": "",
-             "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": []}
+             "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": [],
+             "ha_websocket_url": "", "ha_callback_url": ""}
     if type(data) is not dict or data.keys() - modes.keys():
         raise ValueError("unknown app option")
     for field, value in data.items():
@@ -77,6 +78,8 @@ def options():
     allowed = HAEventAllowlist(config["ha_allowed_events"])
     if config["ha_events_enabled"] and allowed.subscriptions() and mode != "oauth":
         raise ValueError("HA event delivery requires OAuth mode")
+    if bool(config["ha_websocket_url"]) != bool(config["ha_callback_url"]):
+        raise ValueError("configure both HA event URLs or leave both empty")
     return config
 
 
@@ -143,6 +146,8 @@ def startup_options():
     allowed = HAEventAllowlist(config["ha_allowed_events"])
     if config["ha_events_enabled"] and allowed.subscriptions() and mode != "oauth":
         raise ValueError("HA event delivery requires OAuth mode")
+    if bool(config["ha_websocket_url"]) != bool(config["ha_callback_url"]):
+        raise ValueError("configure both HA event URLs or leave both empty")
     return config
 
 
@@ -205,7 +210,9 @@ def run():
                 import websockets.sync.client
             except ImportError:
                 raise SystemExit("HA events require the optional websockets dependency") from None
-            settings = json.loads(read_bounded(DATA / "ha-source.json", LIMIT), object_pairs_hook=unique_object)
+            settings = {"websocket": config["ha_websocket_url"], "callback": config["ha_callback_url"]}
+            if not any(settings.values()):
+                settings = json.loads(read_bounded(DATA / "ha-source.json", LIMIT), object_pairs_hook=unique_object)
             if type(settings) is not dict or set(settings) != {"websocket", "callback"}:
                 raise ValueError("expected approved HA WebSocket and callback URLs")
             approved_callback = settings["callback"]

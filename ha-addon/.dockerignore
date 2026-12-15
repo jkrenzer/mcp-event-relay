@@ -3,3 +3,6 @@
 !edge.py
 !relay-src/
 !relay-src/*.py
+!dependencies/
+!dependencies/*.lock
+!dependencies/install-authplane.py

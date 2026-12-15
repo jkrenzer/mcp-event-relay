@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.1.3"
+version: "0.1.4"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -24,6 +24,8 @@ options:
   tunnel_id: ""
   ha_events_enabled: false
   ha_allowed_events: []
+  ha_websocket_url: ''
+  ha_callback_url: ''
 schema:
   auth_mode: list(disabled|bearer|oauth)
   authplane: bool
@@ -37,3 +39,6 @@ schema:
 
   ha_events_enabled: bool
   ha_allowed_events: [str]
+
+  ha_websocket_url: 'match(^(?:wss://[A-Za-z0-9.:-]+/api/websocket)?$)'
+  ha_callback_url: 'match(^(?:https://[A-Za-z0-9.-]+/[^ ]*)?$)'

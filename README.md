@@ -9,7 +9,7 @@ real hooks, Home Assistant, subscriptions or callbacks.
 
 ## Home Assistant test app
 
-Event Relay is available as an amd64 or aarch64 test app for a disposable Home Assistant OS test instance. The repository build starts in deny-by-default mode and offers opt-in local bearer testing. The private full image adds AuthPlane and Secure MCP Tunnel. See [app setup and operation](ha-addon/DOCS.md).
+Event Relay is available as an amd64 or aarch64 test app for a disposable Home Assistant OS test instance. The repository build starts in deny-by-default mode and offers opt-in local bearer testing. The repository app includes optional AuthPlane and HA event subscriptions. The private full image also includes Secure MCP Tunnel. See [app setup and operation](ha-addon/DOCS.md).
 
 <!-- HA-APP-LINKS:START -->
 [![Add the Event Relay repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjkrenzer%2Fmcp-event-relay.git%23relay-app-test)

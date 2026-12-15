@@ -32,5 +32,11 @@ configuration:
   ha_allowed_events:
     name: Allowed HA event types
     description: Up to 16 exact names or nonempty prefixes followed by *. Empty subscribes to nothing. Prefix matching uses a catch-all connection and filters locally.
+  ha_websocket_url:
+    name: Approved HA WebSocket URL
+    description: Exact trusted wss URL ending in /api/websocket. Store the access token in the private file.
+  ha_callback_url:
+    name: Approved Radius callback URL
+    description: Exact HTTPS callback destination for the test subscription. Leave empty when the source is disabled.
 network:
   8766/tcp: Disabled by default. Enable a host mapping only for a separately restricted proxy.

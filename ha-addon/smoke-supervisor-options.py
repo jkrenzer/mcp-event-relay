@@ -44,6 +44,7 @@ try:
     print("PASS root-only Supervisor options, unprivileged Relay runtime, default MCP denial")
 finally:
     if child.poll() is None:
-        subprocess.run(["/bin/kill", "-TERM", str(child.pid)], user=user.pw_uid,
+        subprocess.run([sys.executable, "-c", "import os, signal, sys; os.kill(int(sys.argv[1]), signal.SIGTERM)",
+                        str(child.pid)], user=user.pw_uid,
                        group=user.pw_gid, extra_groups=[], check=True, timeout=3)
         child.wait(timeout=5)
