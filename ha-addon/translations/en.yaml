@@ -26,5 +26,11 @@ configuration:
   tunnel_id:
     name: Dedicated tunnel ID
     description: Identifier of the approved test tunnel. Enter the key in the private runtime file, never in this field.
+  ha_events_enabled:
+    name: Enable HA event subscriptions
+    description: Off by default. Requires OAuth, the optional HA transport, a private token and reviewed endpoints when the allowlist is nonempty.
+  ha_allowed_events:
+    name: Allowed HA event types
+    description: Up to 16 exact names or nonempty prefixes followed by *. Empty subscribes to nothing. Prefix matching uses a catch-all connection and filters locally.
 network:
   8766/tcp: Disabled by default. Enable a host mapping only for a separately restricted proxy.

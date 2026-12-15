@@ -42,7 +42,8 @@ class _WebSocketPort:
             pass
 
 
-def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None, closed_error=None):
+def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None, closed_error=None,
+                         allowlist=None):
     """Use one explicitly approved WSS endpoint and no environment proxy."""
     if (type(approved_url) is not str or len(approved_url) > 512 or not approved_url.isascii()
             or any(ord(char) < 33 or char == "\\" for char in approved_url)):
@@ -56,6 +57,8 @@ def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None,
     if (type(token) is not str or not 1 <= len(token) <= 1024
             or not token.isascii() or any(not 33 <= ord(char) <= 126 for char in token)):
         raise ValueError("invalid HA runtime token")
+    if allowlist is not None and not allowlist.subscriptions():
+        return None
     tls = verified_tls(tls_context)
     if connect is None:
         from websockets.exceptions import ConnectionClosed
@@ -65,4 +68,4 @@ def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None,
     port = _WebSocketPort(connect(approved_url, ssl=tls, proxy=None, compression=None,
                                  open_timeout=2, close_timeout=1, max_size=MAX_BODY,
                                  max_queue=4), closed_error or EOFError)
-    return HAEventSubscription(port, token)
+    return HAEventSubscription(port, token, allowlist=allowlist)

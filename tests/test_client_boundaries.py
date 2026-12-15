@@ -1,11 +1,12 @@
 from collections import deque
+import base64
 import json
 import unittest
 
 from event_relay.core import Rejected
 from event_relay.fixture_runtime import compose_fixture
 from event_relay.oauth_preflight import example
-from event_relay.source_ha import HAEventSubscription, HomeAssistantSource
+from event_relay.source_ha import HAEventAllowlist, HAEventSubscription, HomeAssistantSource
 from event_relay.source_mqtt import BrokerMessage, MQTTSource, MQTTSubscription
 from event_relay.sources import Feed, SourceRegistry
 
@@ -95,6 +96,93 @@ class ClientBoundaryTests(unittest.TestCase):
             HAEventSubscription(denied, "fixture-ha-token")
         self.assertTrue(denied.closed)
         self.assertEqual(len(denied.sent), 1)
+
+    def test_ha_event_allowlist_selects_exact_or_single_prefix_subscription(self):
+        for entries in ("relay_test", ["*"], ["relay**"], [None], ["a", "a"], ["x" * 65]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                HAEventAllowlist(entries)
+        empty = FakeWebSocket([])
+        HAEventSubscription(empty, "fixture", allowlist=HAEventAllowlist([]))
+        self.assertTrue(empty.closed)
+        self.assertEqual(empty.sent, [])
+        greeting = [{"type": "auth_required"}, {"type": "auth_ok"}]
+        accept = lambda identifier: {"type": "result", "id": identifier, "success": True}
+        event = lambda identifier, name: {
+            "type": "event", "id": identifier, "event": {"event_type": name},
+        }
+        exact = FakeWebSocket(greeting + [accept(1), event(1, "relay_first"), accept(2),
+                                         event(1, "relay_second"), event(2, "relay_second")])
+        subscription = HAEventSubscription(exact, "fixture",
+                                           allowlist=HAEventAllowlist(["relay_second", "relay_first"]))
+        self.assertEqual([frame["event_type"] for frame in exact.sent[1:]], ["relay_first", "relay_second"])
+        self.assertIsNotNone(subscription.read())
+        self.assertIsNone(subscription.read())
+        self.assertIsNotNone(subscription.read())
+        subscription.close()
+        self.assertEqual([frame["subscription"] for frame in exact.sent[-2:]], [1, 2])
+
+        prefix = FakeWebSocket(greeting + [accept(1), event(1, "other"), event(1, "relay_test")])
+        subscription = HAEventSubscription(prefix, "fixture",
+                                           allowlist=HAEventAllowlist(["relay_*", "relay_test"]))
+        self.assertEqual(prefix.sent[1:], [{"id": 1, "type": "subscribe_events"}])
+        self.assertIsNone(subscription.read())
+        self.assertIsNotNone(subscription.read())
+        self.assertIsNone(subscription.read())
+        subscription.close()
+
+    def test_ha_allowed_custom_event_decodes_and_deduplicates(self):
+        registry = SourceRegistry()
+        self.addCleanup(registry.close)
+        registry.register("fixture-owner", "ha", HomeAssistantSource(
+            allowlist=HAEventAllowlist(["relay_*", "relay_test"])))
+        event = {"event_type": "relay_test", "time_fired": "2026-12-13T21:15:00Z",
+                 "context": {"id": "test"}, "data": {"marker": "synthetic"}}
+        frame = {"type": "event", "id": 1, "event": event}
+        delivered = []
+        for message in (frame | {"event": event | {"event_type": "other"}}, frame, frame | {"id": 2}):
+            registry.ingest("fixture-owner", "ha", json.dumps(message).encode(), delivered.append)
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(delivered[0]["type"], "ha.event")
+        self.assertEqual(delivered[0]["producer"]["payload"], event)
+
+    def test_ha_allowed_event_reaches_scoped_callback_once(self):
+        receipts = []
+        callback = "https://subscriber.example.invalid/ha"
+
+        def receive(destination, body, headers):
+            self.assertEqual(destination, callback)
+            self.assertIn("webhook-signature", headers)
+            packet = json.loads(body)
+            if packet.get("type") == "verification":
+                return 200, json.dumps({"challenge": packet["challenge"]}).encode()
+            receipts.append(packet)
+            return 204, b""
+
+        config = {"oauth": example(), "callback": callback, "sources": [
+            {"name": "ha", "kind": "ha_events", "select": ["relay_*", "relay_test"]},
+        ]}
+        with compose_fixture(config, callback_transport=receive) as (endpoint, registry):
+            owner = endpoint.oauth.authenticate(["Bearer synthetic-fixture"])
+            delivery = {"mode": "webhook", "url": callback}
+            params = {"name": "relay.source.v1", "arguments": {"source": "ha"}}
+            endpoint.dispatch("events/subscribe", params | {"delivery": delivery | {
+                "secret": "whsec_" + base64.b64encode(b"k" * 32).decode(),
+            }}, owner)
+            event = {"event_type": "relay_test", "time_fired": "2026-12-13T21:15:00Z",
+                     "context": {"id": "test"}, "data": {"marker": "synthetic"}}
+            frame = {"type": "event", "id": 1, "event": event}
+
+            def produce(message):
+                return registry.ingest(owner.owner, "ha", json.dumps(message).encode(),
+                                       lambda item: endpoint.receive_source(owner.owner, item))
+
+            produce(frame | {"event": event | {"event_type": "other"}})
+            produce(frame)
+            produce(frame | {"id": 2})
+            self.assertEqual(len(receipts), 1)
+            endpoint.dispatch("events/unsubscribe", params | {"delivery": delivery}, owner)
+            produce(frame | {"event": event | {"data": {"marker": "after-unsubscribe"}}})
+            self.assertEqual(len(receipts), 1)
 
     def test_mqtt_exact_qos_ack_no_publish_and_reconnect(self):
         topics = ("fixture/state",)

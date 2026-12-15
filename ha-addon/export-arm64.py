@@ -28,7 +28,9 @@ def require_arm64(stream):
         raise ValueError("expected a Linux ARM64 executable")
 
 
-def export(outputs):
+def export(outputs, label="event-relay-ha-aarch64"):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,80}", label):
+        raise ValueError("invalid bundle label")
     source = outputs / "relay-arm64-artifacts"
     release = outputs / "authplane-v0.2.4-verification" / "checksums.txt"
     if (sha(release) != "19a34dd0d41be5dfc884b4c1cc90d09bd8c2489d34035dddc16bb7cc6d7d3642"
@@ -49,9 +51,14 @@ def export(outputs):
     )):
         raise ValueError("ARM64 wheel set differs from pinned hashes")
 
-    bundle = outputs / "event-relay-ha-aarch64"
-    bundled_zip = outputs / "event-relay-ha-aarch64.zip"
-    checksum = outputs / "event-relay-ha-aarch64.zip.sha256"
+    ha_lock = APP.parent / "tools/ha-app-websockets.lock"
+    ha_wheel = outputs / "ha-app-wheelhouse" / "websockets-16.0-py3-none-any.whl"
+    if "--hash=sha256:" + sha(ha_wheel) not in ha_lock.read_text().split():
+        raise ValueError("HA WebSocket wheel differs from pinned hash")
+
+    bundle = outputs / label
+    bundled_zip = outputs / f"{label}.zip"
+    checksum = outputs / f"{label}.zip.sha256"
     if any(path.exists() for path in (bundle, bundled_zip, checksum)):
         raise FileExistsError("move the existing bundle aside before exporting again")
     app = bundle / "event_relay"
@@ -78,6 +85,9 @@ def export(outputs):
     for wheel in wheels:
         copyfile(wheel, assets / "wheels" / wheel.name)
     copyfile(lock, assets / "requirements.lock")
+    (assets / "ha-wheels").mkdir()
+    copyfile(ha_lock, assets / "ha-wheels" / ha_lock.name)
+    copyfile(ha_wheel, assets / "ha-wheels" / ha_wheel.name)
     (assets / "SHA256SUMS").write_text("".join(
         f"{sha(path)}  {path.relative_to(assets).as_posix()}\n"
         for path in sorted(assets.rglob("*")) if path.is_file()
@@ -93,4 +103,4 @@ def export(outputs):
 
 
 if __name__ == "__main__":
-    export(Path(sys.argv[1]).resolve(strict=True))
+    export(Path(sys.argv[1]).resolve(strict=True), *sys.argv[2:])

@@ -47,6 +47,10 @@ def compose_fixture(config, *, callback_transport=None, source_keys=None):
                        for value in select):
                     raise ValueError("invalid HA entity selection")
                 adapter = HomeAssistantSource(select)
+            elif kind == "ha_events":
+                from .source_ha import HAEventAllowlist, HomeAssistantSource
+
+                adapter = HomeAssistantSource(allowlist=HAEventAllowlist(select))
             elif kind == "mqtt":
                 from .source_mqtt import MQTTSource
 

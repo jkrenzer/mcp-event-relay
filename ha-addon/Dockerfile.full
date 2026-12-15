@@ -4,6 +4,7 @@ WORKDIR /relay
 COPY --from=tunnel /usr/bin/tunnel-client /usr/local/bin/tunnel-client
 COPY staged/event_relay ./event_relay
 COPY staged/wheels /fixture-wheels
+COPY staged/ha-wheels /ha-wheels
 COPY staged/authplane-linux-cp314.lock /fixture-wheels/requirements.lock
 COPY staged/authserver_0.2.4_linux_amd64.tar.gz /tmp/authplane.tar.gz
 COPY staged/tunnel-LICENSE /usr/local/share/licenses/tunnel-client/LICENSE
@@ -11,7 +12,7 @@ RUN set -eu; mkdir -p /opt/authplane /opt/jose; \
     printf '%s  %s\n' 35eb96366fef2bb5533b426550aad04277853dbbcff9576be7832358d197c795 /tmp/authplane.tar.gz | sha256sum -c; \
     tar -xzf /tmp/authplane.tar.gz -C /opt/authplane authserver LICENSE; \
     rm /tmp/authplane.tar.gz; \
-    python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: --require-hashes --find-links /fixture-wheels --target /opt/jose -r /fixture-wheels/requirements.lock
+    python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: --require-hashes --find-links /fixture-wheels --target /opt/jose -r /fixture-wheels/requirements.lock --find-links /ha-wheels -r /ha-wheels/ha-app-websockets.lock
 COPY run.py edge.py /relay/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/jose
 USER root

@@ -36,6 +36,8 @@ def validate_manifest():
         value = options[key]
         if rule == "bool":
             assert value is False, key
+        elif rule == ['str']:
+            assert value == [], key
         elif rule.startswith("match(") and rule.endswith(")"):
             assert value == "" and re.fullmatch(rule[6:-1], value), key
         elif rule == "list(disabled|bearer|oauth)":
@@ -53,9 +55,13 @@ def validate_manifest():
     with TemporaryDirectory() as work, patch.object(run, "DATA", Path(work)):
         (Path(work) / "options.json").write_text(json.dumps(options), encoding="utf-8")
         assert run.options() == options
+        enabled_empty = options | {"ha_events_enabled": True}
+        run.DATA.joinpath("options.json").write_text(json.dumps(enabled_empty), encoding="utf-8")
+        assert run.options() == enabled_empty
         for changes in ({"resource": "http://relay.internal/mcp"}, {"owner": "bad owner"},
                         {"tunnel_id": "wrong"}, {"edge_oauth": True}, {"auth_mode": "oauth"},
-                        {"tunnel": True}, {"edge_mcp": True}):
+                        {"tunnel": True}, {"edge_mcp": True}, {"ha_allowed_events": ["*"]},
+                        {"ha_events_enabled": True, "ha_allowed_events": ["relay_test"]}):
             run.DATA.joinpath("options.json").write_text(json.dumps(options | changes), encoding="utf-8")
             try:
                 run.options()

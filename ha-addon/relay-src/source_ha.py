@@ -1,4 +1,5 @@
 """Read-only Home Assistant frame source."""
+from collections import deque
 import hashlib
 import json
 import re
@@ -16,12 +17,39 @@ class WebSocketPort(Protocol):
     def close(self) -> None: ...
 
 
+class HAEventAllowlist:
+    """Bounded exact names and trailing prefix wildcards."""
+
+    def __init__(self, entries):
+        if type(entries) is not list or len(entries) > 16:
+            raise ValueError("HA event allowlist must be a list of up to 16 entries")
+        if any(type(entry) is not str or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}\*?", entry)
+               for entry in entries) or len(set(entries)) != len(entries):
+            raise ValueError("HA event entries must be unique names or nonempty prefixes followed by *")
+        self.exact = frozenset(entry for entry in entries if not entry.endswith("*"))
+        self.prefixes = tuple(entry[:-1] for entry in entries if entry.endswith("*"))
+
+    def matches(self, event_type):
+        return type(event_type) is str and (event_type in self.exact or event_type.startswith(self.prefixes))
+
+    def subscriptions(self):
+        # One catch-all avoids duplicate delivery when patterns overlap.
+        return (None,) if self.prefixes else tuple(sorted(self.exact))
+
+
 class HAEventSubscription:
     """Read-only HA application handshake over an injected WebSocket port."""
 
-    def __init__(self, socket: WebSocketPort, token: str):
+    def __init__(self, socket: WebSocketPort, token: str, *, allowlist=None):
         self._socket = socket
         self._closed = False
+        self._allowlist = allowlist if allowlist is not None else HAEventAllowlist(["state_changed"])
+        self._subscriptions = dict(enumerate(self._allowlist.subscriptions(), start=1))
+        self._pending = deque()
+        if not self._subscriptions:
+            self._closed = True
+            socket.close()
+            return
         try:
             if (type(token) is not str or not 1 <= len(token) <= 1024
                     or not token.isascii() or any(ord(char) < 33 for char in token)):
@@ -31,8 +59,12 @@ class HAEventSubscription:
             self._send({"type": "auth", "access_token": token})
             if self._receive()[0].get("type") != "auth_ok":
                 raise Rejected(401)
-            self._send({"id": 1, "type": "subscribe_events", "event_type": "state_changed"})
-            self._expect_result(1)
+            for session_id, event_type in self._subscriptions.items():
+                request = {"id": session_id, "type": "subscribe_events"}
+                if event_type is not None:
+                    request["event_type"] = event_type
+                self._send(request)
+                self._expect_result(session_id)
         except (OSError, EOFError, Rejected):
             self._closed = True
             socket.close()
@@ -52,35 +84,49 @@ class HAEventSubscription:
         return load_object(raw), raw
 
     def _expect_result(self, message_id):
-        response, _ = self._receive()
-        if (response.get("type") != "result" or type(response.get("id")) is not int
-                or response["id"] != message_id or response.get("success") is not True):
-            raise Rejected(403)
+        for _ in range(17):
+            response, raw = self._receive()
+            if response.get("type") == "event":
+                if self._matches_frame(response) and len(self._pending) < 16:
+                    self._pending.append(raw)
+                continue
+            if (response.get("type") == "result" and type(response.get("id")) is int
+                    and response["id"] == message_id and response.get("success") is True):
+                return
+            break
+        raise Rejected(403)
+
+    def _matches_frame(self, frame):
+        if (frame.get("type") != "event" or type(frame.get("id")) is not int
+                or frame["id"] not in self._subscriptions):
+            return False
+        if type(frame.get("event")) is not dict:
+            raise Rejected(400)
+        event_type = frame["event"].get("event_type")
+        expected = self._subscriptions[frame["id"]]
+        return (expected is None or expected == event_type) and self._allowlist.matches(event_type)
 
     def read(self):
         if self._closed:
             return None
+        if self._pending:
+            return self._pending.popleft()
         try:
             frame, raw = self._receive()
         except TimeoutError:
             return None
-        if (frame.get("type") != "event" or type(frame.get("id")) is not int
-                or frame["id"] != 1):
-            return None
-        if type(frame.get("event")) is not dict:
-            raise Rejected(400)
-        return raw if frame["event"].get("event_type") == "state_changed" else None
+        return raw if self._matches_frame(frame) else None
 
     def close(self):
         if self._closed:
             return
         self._closed = True
         try:
-            self._send({"id": 2, "type": "unsubscribe_events", "subscription": 1})
-            # Events already queued may arrive before the acknowledgment.
+            for message_id, subscription in enumerate(self._subscriptions, start=len(self._subscriptions) + 1):
+                self._send({"id": message_id, "type": "unsubscribe_events", "subscription": subscription})
             for _ in range(3):
                 result, _ = self._receive()
-                if result.get("type") == "result" and type(result.get("id")) is int and result["id"] == 2:
+                if result.get("type") == "result" and type(result.get("id")) is int and result["id"] == message_id:
                     return
         except (OSError, EOFError, Rejected):
             pass
@@ -89,23 +135,31 @@ class HAEventSubscription:
 
 
 class HomeAssistantSource:
-    """Read-only state_changed fixture using a caller-identified entity set."""
+    """Decode allowlisted HA events or the legacy exact entity selection."""
 
-    def __init__(self, entity_ids):
+    def __init__(self, entity_ids=(), *, allowlist=None):
         self._entity_ids = frozenset(entity_ids)
+        self._allowlist = allowlist
 
     def decode(self, raw):
         frame = load_object(raw)
         if frame.get("type") != "event" or type(frame.get("event")) is not dict:
             raise Rejected(400)
         event = frame["event"]
-        if event.get("event_type") != "state_changed":
+        event_type = event.get("event_type")
+        if self._allowlist is None:
+            if event_type != "state_changed":
+                return None
+        elif not self._allowlist.matches(event_type):
             return None
         data = event.get("data")
-        if type(data) is not dict or type(data.get("entity_id")) is not str:
+        if type(data) is not dict:
             raise Rejected(400)
-        if data["entity_id"] not in self._entity_ids:
-            return None
+        if self._allowlist is None:
+            if type(data.get("entity_id")) is not str:
+                raise Rejected(400)
+            if data["entity_id"] not in self._entity_ids:
+                return None
         context = event.get("context")
         if type(context) is not dict:
             raise Rejected(400)
@@ -122,5 +176,5 @@ class HomeAssistantSource:
         # and envelope bounds. Context alone can span several state changes.
         # Use the complete original event for replay identity across re-encoding.
         canonical = json.dumps(event, sort_keys=True, separators=(",", ":")).encode()
-        return SourceRecord("ha.state_changed", hashlib.sha256(canonical).hexdigest(),
+        return SourceRecord("ha.state_changed" if event_type == "state_changed" else "ha.event", hashlib.sha256(canonical).hexdigest(),
                             occurred.isoformat().replace("+00:00", "Z"), event)

@@ -19,3 +19,9 @@ If an optional binary is missing, disable its option and use the repository buil
 Use Stop and then Uninstall on the Event Relay app page in the disposable test guest. Confirm the app is absent from the installed list. If you imported a local copy, remove only that copy after confirming its guest path. If testing a repository URL, remove that repository only if it was added for this test alone.
 
 See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for private full-image staging, exact runtime files, NGINX Proxy Manager and nginx routing, licensing and release gates, and prior local test evidence.
+
+## HA event source preview
+
+Enable HA event subscriptions and supply up to 16 exact event names or a nonempty prefix ending in *. An empty list opens no connection. Prefix entries share a catch-all HA subscription and Relay filters locally. Use exact entries when practical to limit traffic at the source.
+
+Active delivery requires OAuth mode and the private full image with its pinned WebSocket dependency. The app expects the approved WSS endpoint and exact HTTPS callback in the private ha-source.json file under /data using the websocket and callback keys. Keep the approved read-only runtime token in /data/ha-source-token. The app scopes the ha source to the configured OAuth owner. This path is under local test. Ask for approval before enabling it against a real HA instance or callback.

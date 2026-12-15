@@ -9,6 +9,7 @@ import re
 import secrets
 import signal
 import subprocess
+from time import monotonic
 from urllib.parse import quote_plus, urlencode
 
 from edge import start_edge
@@ -17,6 +18,9 @@ from event_relay.oauth import OAuthResource
 from event_relay.oauth_tunnel_discovery import LOCAL_ORIGIN, METADATA, reviewed_url
 from event_relay.private_runtime import private_runtime
 from event_relay.signed_oauth import AuthPlaneTokenVerifier
+from event_relay.source_ha import HAEventAllowlist, HomeAssistantSource
+from event_relay.sources import Feed, SourceRegistry
+from event_relay.transport_ha import open_ha_subscription
 
 DATA = Path("/data")
 RELAY_PORT = 8765
@@ -43,7 +47,7 @@ def options():
     data = json.loads(read_bounded(DATA / "options.json", LIMIT), object_pairs_hook=unique_object)
     modes = {"auth_mode": "disabled", "authplane": False, "tunnel": False,
              "edge_oauth": False, "edge_mcp": False, "resource": "", "issuer": "",
-             "owner": "", "tunnel_id": ""}
+             "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": []}
     if type(data) is not dict or data.keys() - modes.keys():
         raise ValueError("unknown app option")
     for field, value in data.items():
@@ -70,6 +74,9 @@ def options():
         raise ValueError("use the explicit registered OAuth subject")
     if (config["tunnel"] or config["tunnel_id"]) and not re.fullmatch(r"tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}", config["tunnel_id"]):
         raise ValueError("invalid dedicated tunnel identifier")
+    allowed = HAEventAllowlist(config["ha_allowed_events"])
+    if config["ha_events_enabled"] and allowed.subscriptions() and mode != "oauth":
+        raise ValueError("HA event delivery requires OAuth mode")
     return config
 
 
@@ -133,6 +140,9 @@ def startup_options():
             os.setuid(account.pw_uid)
         except (KeyError, OSError, ValueError):
             raise SystemExit("Cannot switch to the unprivileged Relay runtime user") from None
+    allowed = HAEventAllowlist(config["ha_allowed_events"])
+    if config["ha_events_enabled"] and allowed.subscriptions() and mode != "oauth":
+        raise ValueError("HA event delivery requires OAuth mode")
     return config
 
 
@@ -143,6 +153,8 @@ def run():
         if config[option] and not Path(binary).is_file():
             raise SystemExit(f"{option} requires the optional local full build")
     mode = config["auth_mode"]
+    allowed = HAEventAllowlist(config["ha_allowed_events"])
+    ha_active = config["ha_events_enabled"] and bool(allowed.subscriptions())
     oauth = None
     bearer = None
     if mode == "oauth":
@@ -151,7 +163,7 @@ def run():
         oauth = oauth_type(
             resource=config["resource"], issuer=config["issuer"],
             metadata_url="https://" + parsed.netloc + METADATA + parsed.path.rstrip("/"),
-            owners={config["owner"]: {"fixture"}},
+            owners={config["owner"]: {"fixture", "ha"} if ha_active else {"fixture"}},
             introspect=local_introspection(secret("introspection-client-id", minimum=8).decode("ascii"),
                                            secret("introspection-client-secret").decode("ascii")),
             verify_token=AuthPlaneTokenVerifier(read_bounded(DATA / "issuer-public.pem", 4096)),
@@ -187,7 +199,36 @@ def run():
                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             children.append(provider)
             cleanup.callback(terminate, provider)
-        with private_runtime(":memory:", bearer, secrets.token_bytes(32), oauth=oauth, port=RELAY_PORT) as (server, _):
+        feed = bind_source = approved_callback = accept = None
+        if ha_active:
+            try:
+                import websockets.sync.client
+            except ImportError:
+                raise SystemExit("HA events require the optional websockets dependency") from None
+            settings = json.loads(read_bounded(DATA / "ha-source.json", LIMIT), object_pairs_hook=unique_object)
+            if type(settings) is not dict or set(settings) != {"websocket", "callback"}:
+                raise ValueError("expected approved HA WebSocket and callback URLs")
+            approved_callback = settings["callback"]
+            owner = config["owner"]
+            token = secret("ha-source-token", minimum=1).decode("ascii")
+            registry = SourceRegistry()
+            cleanup.callback(registry.close)
+            registry.register(owner, "ha", HomeAssistantSource(allowlist=allowed))
+            feed = Feed(lambda: open_ha_subscription(settings["websocket"], token, allowlist=allowed))
+            cleanup.callback(feed.close)
+
+            def bind_source(endpoint):
+                nonlocal accept
+
+                def accept(raw):
+                    try:
+                        registry.ingest(owner, "ha", raw, lambda event: endpoint.receive_source(owner, event))
+                    except Rejected:
+                        # Keep a malformed or unrepresentable source frame out of delivery.
+                        return
+
+        with private_runtime(":memory:", bearer, secrets.token_bytes(32), oauth=oauth, port=RELAY_PORT,
+                             approved_callback=approved_callback, bind_source=bind_source) as (server, _):
             if config["edge_oauth"] or config["edge_mcp"]:
                 start_edge(cleanup, config)
             if config["tunnel"]:
@@ -210,6 +251,8 @@ def run():
             print("Relay app ready on container loopback", flush=True)
             while all(child.poll() is None for child in children):
                 server.handle_request()
+                if feed is not None:
+                    feed.step(monotonic(), accept)
             raise SystemExit("optional app process exited")
 
 
