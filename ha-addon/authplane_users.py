@@ -32,7 +32,7 @@ def sync_users(path, users, key):
         raise ValueError("invalid private AuthPlane user state")
     records = json.loads(path.read_text()) if path.exists() else {}
     if not records and not users:
-        return {}, {}
+        return {}, set()
     if len(records.keys() | users.keys()) > 64:
         raise ValueError("too many managed AuthPlane user names")
 

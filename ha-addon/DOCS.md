@@ -22,7 +22,7 @@ See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for exact runtime
 
 Configure the HA source under **Event input modules**. The App supports one Home Assistant input. Set its name, owner, and up to 16 exact event names or a nonempty prefix ending in `*`. An empty list opens no connection. Keep **enabled** false until OAuth discovery and the callback are approved. Prefer exact names to limit upstream traffic.
 
-Leave `websocket_url` blank to use `ws://homeassistant:8123/api/websocket` over the private Supervisor network. This default uses plaintext only on that internal network. An override must use verified `wss://`. [Supervisor internal DNS](https://contributors.home-assistant.io/apps/guides/communication/#the-internal-network) Use the source entry's `token` or `token_file` and set the exact approved HTTPS `callback_url` before enabling. The old top-level HA source fields are superseded. Before upgrading a configured legacy source, copy its settings into one `inputs` entry (use name `ha` to retain existing scope).
+The default disabled input comes with the local WebSocket address filled in. On existing inputs, leave `websocket_url` blank or use `ws://homeassistant:8123/api/websocket` over the private Supervisor network. This default uses plaintext only on that internal network. An override must use verified `wss://`. [Supervisor internal DNS](https://contributors.home-assistant.io/apps/guides/communication/#the-internal-network) Use the source entry's `token` or `token_file` and set the exact approved HTTPS `callback_url` before enabling. The old top-level HA source fields are superseded. Before upgrading a configured legacy source, copy its settings into one `inputs` entry (use name `ha` to retain existing scope).
 
 ## Credentials and migration
 
@@ -31,6 +31,12 @@ The app configuration offers masked fields for the Relay bearer, HA access token
 When AuthPlane is enabled and no value or legacy file is supplied, the app generates its admin key and session secret once at startup. They are in /data/authplane-private/authplane-admin-key and /data/authplane-private/authplane-session-secret with mode 0600. A new AuthPlane instance also stores its SQLite database and signing key directory in /data/authplane-private. Existing /data/authplane.sqlite and /data/authplane-signing.pem retain their legacy location. The reviewed /data/authplane.yaml and provisioned introspection identity are still required where applicable. The HA token and OpenAI scoped key come from their issuing services.
 
 Home Assistant includes the private /data directory in app backups. Restore that app's data when migrating. For a manual migration, stop the app and copy its private directory, any legacy AuthPlane state and the runtime credential files. Preserve file ownership and mode, and transfer through an authorized private path. Credentials set in the UI are restored with the app data or must be entered again if migrating without its options. [Home Assistant app data and backups](https://contributors.home-assistant.io/apps/reference/environment/)
+
+## If a setting is rejected
+
+For the HA canary, choose **relay.source.v1** under the OAuth user's **Allowed Relay event types**, then add **relay_test** under the HA input's **Home Assistant event names**. Use **homeassistant** as the allowed source if you kept the default source name. Keep the starter input switched off until the owner, access token and approved delivery URL are ready.
+
+Home Assistant validates the form when you save. For checks that depend on several settings or private files, save and start the App, then read the first **Relay configuration** line on the **Logs** tab. It names the field and the action to take. If the OAuth signing key is missing or invalid, place the public RSA key matching AuthPlane's JWKS at /data/issuer-public.pem and make it readable by the Relay runtime user. Use the public key PEM, never the issuer's private signing key. A valid PEM from a different issuer can load at startup, so verify the key against the intended AuthPlane instance before testing sign-in. On Home Assistant versions that display raw YAML keys in list editors, use the field names from the examples below.
 
 ## Scoped bearer access
 

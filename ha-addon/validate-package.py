@@ -39,7 +39,13 @@ def validate_manifest():
         elif rule == "password?":
             assert value == "", key
         elif isinstance(rule, list) and len(rule) == 1:
-            assert value == [] and isinstance(rule[0], (dict, str)), key
+            assert isinstance(value, list) and isinstance(rule[0], (dict, str)), key
+            if key == "inputs":
+                assert value == [{"name": "homeassistant", "kind": "homeassistant-event",
+                                  "enabled": False, "websocket_url": run.SUPERVISOR_HA_WS,
+                                  "allowed_events": []}]
+            else:
+                assert value == [], key
         elif rule.startswith("match(") and rule.endswith(")"):
             assert value == "" and re.fullmatch(rule[6:-1], value), key
         elif rule == "list(disabled|bearer|scoped_bearer|oauth)":
@@ -54,6 +60,11 @@ def validate_manifest():
     assert all(isinstance(description, str) and description for description in labels["network"].values())
     assert all(item["name"] and item["description"]
                for item in labels["configuration"].values())
+    for key, rule in schema.items():
+        if isinstance(rule, list) and isinstance(rule[0], dict):
+            fields = labels["configuration"][key]["fields"]
+            assert fields.keys() == rule[0].keys(), key
+            assert all(item["name"] and item["description"] for item in fields.values()), key
     with TemporaryDirectory() as work, patch.object(run, "DATA", Path(work)):
         (Path(work) / "options.json").write_text(json.dumps(options), encoding="utf-8")
         assert all(run.options()[key] == value for key, value in options.items())
@@ -67,7 +78,7 @@ def validate_manifest():
         with patch_secret.object(run, "generated_secret", return_value=Path(work) / "relay-bearer") as generate:
             assert run.secret(options, "authplane-admin-key", generate=True) == b"f" * 32
             generate.assert_called_once_with("authplane-admin-key")
-        enabled_empty = options | {"ha_events_enabled": True}
+        enabled_empty = options | {"ha_events_enabled": True, "inputs": []}
         run.DATA.joinpath("options.json").write_text(json.dumps(enabled_empty), encoding="utf-8")
         assert run.options()["ha_events_enabled"]
         grant = {"owner": "fixture-user", "token_file": "relay-bearer",
@@ -100,13 +111,32 @@ def validate_manifest():
                         {"tunnel_id": "wrong"}, {"edge_oauth": True}, {"auth_mode": "oauth"},
                         {"tunnel": True}, {"edge_mcp": True}, {"ha_allowed_events": ["*"]},
                         {"ha_events_enabled": True, "ha_allowed_events": ["relay_test"]}):
-            run.DATA.joinpath("options.json").write_text(json.dumps(options | changes), encoding="utf-8")
+            run.DATA.joinpath("options.json").write_text(json.dumps(options | {"inputs": []} | changes), encoding="utf-8")
             try:
                 run.options()
             except ValueError:
                 pass
             else:
                 raise AssertionError(f"invalid option combination accepted: {tuple(changes)}")
+        wrong_event = {"name": "chatgpt", "email": "test@example.invalid", "enabled": False,
+                       "sources": ["homeassistant"], "events": ["relay_test"]}
+        cases = [
+            (options | {"oauth_users": [wrong_event]}, "Allowed Relay event types"),
+            (options | {"auth_mode": "oauth", "authplane": True}, "Canonical MCP resource URL"),
+            (structured | {"inputs": [source | {"websocket_url": "ws://untrusted.internal/api/websocket"}]},
+             "Home Assistant connection"),
+            (structured | {"inputs": [source | {"callback_url": "http://untrusted.internal/events"}]},
+             "Approved delivery URL"),
+            (structured | {"inputs": [source | {"callback_url": ""}]}, "Approved delivery URL"),
+        ]
+        for data, expected in cases:
+            run.DATA.joinpath("options.json").write_text(json.dumps(data), encoding="utf-8")
+            try:
+                run.options()
+            except run.AppConfigError as exc:
+                assert expected in str(exc) and "untrusted.internal" not in str(exc), exc
+            else:
+                raise AssertionError(f"expected configuration feedback for {expected}")
     print("PASS documented app manifest fields and Supervisor-shaped options import")
 
 

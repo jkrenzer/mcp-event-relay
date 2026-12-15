@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.1.6"
+version: "0.1.7"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -37,7 +37,12 @@ options:
   bearer_grants: []
   oauth_grants: []
   oauth_users: []
-  inputs: []
+  inputs:
+    - name: homeassistant
+      kind: homeassistant-event
+      enabled: false
+      websocket_url: ws://homeassistant:8123/api/websocket
+      allowed_events: []
 schema:
   auth_mode: list(disabled|bearer|scoped_bearer|oauth)
   authplane: bool
@@ -57,9 +62,9 @@ schema:
   authplane_session_secret: password?
   tunnel_runtime_key: password?
   bearer_sources: [str]
-  bearer_events: [str]
+  bearer_events: ['list(relay.source.v1|session.finished)']
   credentials:
-    - name: str
+    - name: 'list(relay_bearer|ha_source_token|introspection_client_id|introspection_client_secret|authplane_admin_key|authplane_session_secret|tunnel_runtime_key)'
       value: password?
       file: str?
   bearer_grants:
@@ -67,24 +72,24 @@ schema:
       token: password?
       token_file: str?
       sources: [str]
-      events: [str]
+      events: ['list(relay.source.v1|session.finished)']
   oauth_grants:
     - subject: str
       sources: [str]
-      events: [str]
+      events: ['list(relay.source.v1|session.finished)']
   oauth_users:
     - name: str
-      email: str
+      email: email
       enabled: bool
       password: password?
       password_file: str?
       sources: [str]
-      events: [str]
+      events: ['list(relay.source.v1|session.finished)']
   inputs:
     - name: str
       kind: list(homeassistant-event)
       enabled: bool
-      owner: str
+      owner: str?
       websocket_url: str?
       callback_url: str?
       allowed_events: [str]

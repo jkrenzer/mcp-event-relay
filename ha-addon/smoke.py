@@ -116,6 +116,27 @@ def main():
     oauth = config | {"auth_mode": "oauth", "oauth_users": [account],
                       "introspection_client_id": "fixture-client",
                       "introspection_client_secret": secrets.token_hex(32)}
+    explicit = {key: value for key, value in oauth.items() if key != "oauth_users"}
+    explicit["oauth_grants"] = [{"subject": "existing-user", "sources": ["ha"],
+                                 "events": ["relay.source.v1"]}]
+    with app(explicit) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+    print("PASS fresh instance with explicit OAuth grants and no managed users", flush=True)
+
+    pem_path = DATA / "issuer-public.pem"
+    public_pem = pem_path.read_bytes()
+    for pem, expected in ((None, "install the trusted AuthPlane public key"),
+                          (b"synthetic-invalid-pem", "must contain the matching AuthPlane RSA public key")):
+        if pem is None:
+            pem_path.unlink()
+        else:
+            pem_path.write_bytes(pem)
+        (DATA / "options.json").write_text(json.dumps(explicit), encoding="utf-8")
+        failed = subprocess.run([sys.executable, "/relay/run.py"], capture_output=True, timeout=10)
+        assert failed.returncode == 1
+        assert expected in failed.stderr.decode() and b"synthetic-invalid-pem" not in failed.stderr
+    pem_path.write_bytes(public_pem)
+    print("PASS field-specific missing and invalid issuer public key diagnostics", flush=True)
     admin_headers = {"Authorization": "Bearer " + first[0].decode().strip()}
     def accounts():
         status, body = request(9001, "/admin/users", headers=admin_headers)

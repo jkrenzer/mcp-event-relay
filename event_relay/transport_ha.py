@@ -45,9 +45,7 @@ class _WebSocketPort:
             pass
 
 
-def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None, closed_error=None,
-                         allowlist=None):
-    """Use Supervisor DNS or one explicitly approved WSS endpoint."""
+def validate_ha_url(approved_url):
     if (type(approved_url) is not str or len(approved_url) > 512 or not approved_url.isascii()
             or any(ord(char) < 33 or char == "\\" for char in approved_url)):
         raise ValueError("invalid approved HA endpoint")
@@ -57,6 +55,13 @@ def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None,
         raise ValueError("approved HA WebSocket endpoint required")
     if url.port is not None and not 1 <= url.port <= 65535:
         raise ValueError("invalid HA port")
+    return url
+
+
+def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None, closed_error=None,
+                         allowlist=None):
+    """Use Supervisor DNS or one explicitly approved WSS endpoint."""
+    url = validate_ha_url(approved_url)
     if (type(token) is not str or not 1 <= len(token) <= 1024
             or not token.isascii() or any(not 33 <= ord(char) <= 126 for char in token)):
         raise ValueError("invalid HA runtime token")

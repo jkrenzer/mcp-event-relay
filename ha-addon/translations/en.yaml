@@ -4,7 +4,7 @@ configuration:
     description: Disabled denies all MCP requests. Bearer requires the private relay-bearer file. OAuth requires AuthPlane and an issuer, resource and authorized subject.
   authplane:
     name: Run private AuthPlane
-    description: Off by default. Requires a reviewed private AuthPlane configuration.
+    description: Off by default. Set up the AuthPlane issuer in /data/authplane.yaml before starting.
   authplane_admin_ui:
     name: Expose AuthPlane administration on the private app network
     description: Off by default. Enables the admin API and UI on app-network port 9001. For a trusted private proxy only.
@@ -19,55 +19,141 @@ configuration:
     description: Off by default. Enables the exact configured MCP path on the app network. Leave off for tunnel-only MCP.
   resource:
     name: Canonical MCP resource URL
-    description: Exact HTTPS URL, including its path. Required for OAuth or direct MCP.
+    description: Use the same HTTPS URL, including its path, in Relay, AuthPlane and the ChatGPT OAuth Resource field.
   issuer:
     name: Canonical OAuth issuer
-    description: Exact HTTPS origin with no path or trailing slash. Required when AuthPlane is enabled.
+    description: Use the HTTPS address of the AuthPlane login service, with no path or trailing slash.
   owner:
-    name: OAuth owner subject
-    description: Exact subject identifier provisioned at the issuer. Required in OAuth mode.
+    name: Existing account subject (single-owner setup)
+    description: Leave blank when using managed OAuth users or OAuth subject grants. Otherwise enter the issuer-assigned subject. For a single scoped Bearer grant, enter its owner name.
   tunnel_id:
     name: Dedicated tunnel ID
     description: Identifier of the approved test tunnel. Enter the key in the private runtime file, never in this field.
   relay_bearer:
     name: Relay bearer token
-    description: Optional. Leave blank to read the corresponding private file.
+    description: "Paste the private Relay token here or store it in /data/relay-bearer."
   introspection_client_id:
     name: AuthPlane introspection client ID
-    description: Optional. Leave blank to read the corresponding private file.
+    description: "Use the ID of Relay's private AuthPlane client for token checks, or /data/introspection-client-id. The ChatGPT client has its own ID."
   introspection_client_secret:
     name: AuthPlane introspection client secret
-    description: Optional. Leave blank to read the corresponding private file.
+    description: "Use the secret of Relay's private AuthPlane client for token checks, or /data/introspection-client-secret."
   authplane_admin_key:
     name: AuthPlane admin API key
-    description: Optional. Leave blank to use the private file or generate a value on first AuthPlane start.
+    description: "Leave blank to reuse the private file or generate a key on first AuthPlane startup. Used only for private administration and user provisioning."
   authplane_session_secret:
     name: AuthPlane session secret
-    description: Optional. Leave blank to use the private file or generate a value on first AuthPlane start.
+    description: "Leave blank to reuse the private file or generate a secret on first AuthPlane startup. Used to protect browser login sessions."
   tunnel_runtime_key:
     name: OpenAI tunnel runtime key
-    description: Optional. Leave blank to read the corresponding private file.
+    description: "Use the runtime key scoped to this OpenAI tunnel, or store it in /data/tunnel-runtime-key."
   bearer_sources:
     name: Scoped bearer source names
-    description: Exact Relay source names this identity may subscribe to. Use ha for the HA event canary.
+    description: Enter the source name from Event input modules, such as homeassistant.
   bearer_events:
     name: Scoped bearer MCP event names
     description: Allowed MCP events for this identity. Use relay.source.v1 for HA events or session.finished for session completions.
   credentials:
     name: Credential entries
     description: Use exactly one masked value or private file for each named credential.
+    fields:
+      name:
+        name: "Credential type"
+        description: "Choose which App setting this credential supplies."
+      value:
+        name: "Credential value"
+        description: "Enter the secret here or use the file field. Do not enter both."
+      file:
+        name: "Private credential file"
+        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
   bearer_grants:
     name: Bearer identity grants
     description: Bind a token or token file to an owner and exact sources and MCP events.
+    fields:
+      owner:
+        name: "Token owner"
+        description: "A stable name for this token. Use it as the event input owner if this identity owns the source."
+      token:
+        name: "Bearer token"
+        description: "Enter the token here or use the file field."
+      token_file:
+        name: "Private token file"
+        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
+      sources:
+        name: "Allowed sources"
+        description: "Enter the exact name from Event input modules, such as homeassistant."
+      events:
+        name: "Allowed Relay event types"
+        description: "Select relay.source.v1 for source events or session.finished for session completion."
   oauth_grants:
     name: OAuth subject grants
     description: Bind each registered issuer subject to exact sources and MCP events.
+    fields:
+      subject:
+        name: "Existing OAuth subject"
+        description: "Use the exact sub identifier issued by AuthPlane, as seen in the signed token."
+      sources:
+        name: "Allowed sources"
+        description: "Enter the exact name from Event input modules, such as homeassistant."
+      events:
+        name: "Allowed Relay event types"
+        description: "Select relay.source.v1 for source events or session.finished for session completion."
   oauth_users:
     name: YAML-managed OAuth users
     description: Manage local AuthPlane logins and Relay event grants. Use a stable name and one password or private file.
+    fields:
+      name:
+        name: "Account name"
+        description: "Choose a stable name. Use this same name as the event input owner."
+      email:
+        name: "Sign-in email"
+        description: "The address the user enters on the AuthPlane login page."
+      enabled:
+        name: "Allow sign-in"
+        description: "Switch off to disable the account and revoke its tokens after restart."
+      password:
+        name: "Sign-in password"
+        description: "Use 12 to 72 UTF-8 bytes here or use a password file. A password change requires signing in again."
+      password_file:
+        name: "Private password file"
+        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
+      sources:
+        name: "Allowed sources"
+        description: "Enter the exact name from Event input modules, such as homeassistant."
+      events:
+        name: "Allowed Relay event types"
+        description: "Select relay.source.v1 for source events or session.finished for session completion."
   inputs:
     name: Event input modules
     description: Configure one Home Assistant input. Leave the WebSocket URL blank for Supervisor DNS. Set the approved callback, event allowlist and token or token file before enabling.
+    fields:
+      name:
+        name: "Source name"
+        description: "Use this exact name in the owner's allowed sources. Keep homeassistant for the default source."
+      kind:
+        name: "Source type"
+        description: "Choose Home Assistant events for the built-in HA source."
+      enabled:
+        name: "Listen for events"
+        description: "Leave off until the owner, allowlist, token and approved callback are ready."
+      owner:
+        name: "Source owner"
+        description: "Use the managed OAuth account name, existing OAuth subject or scoped Bearer owner that may receive this source."
+      websocket_url:
+        name: "Home Assistant connection"
+        description: "Keep ws://homeassistant:8123/api/websocket for the Supervisor network. A different address must start with wss:// and end with /api/websocket."
+      callback_url:
+        name: "Approved delivery URL"
+        description: "Use the exact HTTPS destination ChatGPT sends during an event subscription. This differs from the OAuth sign-in redirect."
+      allowed_events:
+        name: "Home Assistant event names"
+        description: "Enter up to 16 exact names, such as relay_test, or nonempty prefixes followed by *. Empty listens to nothing."
+      token:
+        name: "Home Assistant access token"
+        description: "Use a token from your Home Assistant profile or use a token file. This is separate from the Relay bearer token."
+      token_file:
+        name: "Private HA token file"
+        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
 network:
   8766/tcp: Disabled by default. Enable a host mapping only for a separately restricted proxy.
   9001/tcp: Disabled by default. Keep off unless using a restricted private administration path.
