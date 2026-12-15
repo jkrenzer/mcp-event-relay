@@ -12,8 +12,8 @@ real hooks, Home Assistant, subscriptions or callbacks.
 Event Relay is available as an amd64 local app for a disposable Home Assistant OS test instance. The repository build starts in deny-by-default mode and offers opt-in local bearer testing. The private full image adds AuthPlane and Secure MCP Tunnel. See [app setup and operation](ha-addon/DOCS.md).
 
 <!-- HA-APP-LINKS:START -->
-[![Add the Event Relay repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjkrenzer%2Fmcp-event-relay.git)
-[![Open Event Relay to install](https://my.home-assistant.io/badges/supervisor_app.svg)](https://my.home-assistant.io/redirect/supervisor_app/?app=5bd7dd34_event_relay&repository_url=https%3A%2F%2Fgithub.com%2Fjkrenzer%2Fmcp-event-relay.git)
+[![Add the Event Relay repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjkrenzer%2Fmcp-event-relay.git%23relay-app-test)
+[![Open Event Relay to install](https://my.home-assistant.io/badges/supervisor_app.svg)](https://my.home-assistant.io/redirect/supervisor_app/?app=8018fb31_event_relay&repository_url=https%3A%2F%2Fgithub.com%2Fjkrenzer%2Fmcp-event-relay.git%23relay-app-test)
 <!-- HA-APP-LINKS:END -->
 
 Copy the ha-addon directory into the test instance's local_apps directory and reload the app store before opening the local app button. Select the disposable test instance in My Home Assistant. For repository installation, use Add Repository first and then open Event Relay to install it. The buttons use the configured GitHub URL. The Supervisor must be able to fetch the repository from the test guest.
