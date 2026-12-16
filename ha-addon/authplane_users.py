@@ -9,7 +9,11 @@ import secrets
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 
-from event_relay.core import NAME
+from event_relay.core import valid_owner
+
+
+class UserSyncError(ValueError):
+    """Operator-facing user provisioning failure without response bodies."""
 
 
 def admin_request(key, method, path, body=None):
@@ -20,7 +24,7 @@ def admin_request(key, method, path, body=None):
         with connection.getresponse() as response:
             data = response.read(262_145)
             if response.status not in (200, 201, 204) or len(data) > 262_144:
-                raise ValueError(f"AuthPlane user provisioning returned HTTP {response.status}")
+                raise UserSyncError(f"AuthPlane user provisioning returned HTTP {response.status}")
             return json.loads(data) if data else None
     finally:
         connection.close()
@@ -29,12 +33,12 @@ def admin_request(key, method, path, body=None):
 def sync_users(path, users, key):
     """Persist ownership before creating accounts and recover interrupted creates by marker."""
     if path.is_symlink() or path.exists() and path.stat().st_mode & 0o077:
-        raise ValueError("invalid private AuthPlane user state")
+        raise UserSyncError("invalid private AuthPlane user state")
     records = json.loads(path.read_text()) if path.exists() else {}
     if not records and not users:
         return {}, set()
     if len(records.keys() | users.keys()) > 64:
-        raise ValueError("too many managed AuthPlane user names")
+        raise UserSyncError("too many managed AuthPlane user names")
 
     def save():
         with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
@@ -58,15 +62,15 @@ def sync_users(path, users, key):
             break
         except (ConnectionRefusedError, HTTPException) as exc:
             if monotonic() >= deadline:
-                raise ValueError("AuthPlane Admin API did not become ready") from exc
+                raise UserSyncError("AuthPlane Admin API did not become ready") from exc
             sleep(0.15)
     subjects, retired_subjects = {}, {}
     by_id = {user["id"]: user for user in accounts}
 
     def checked(account, marker):
         if (account.get("name") != marker or account.get("role") != "user"
-                or account.get("provider") != "local" or not NAME.fullmatch(account["id"])):
-            raise ValueError("AuthPlane account ownership mismatch")
+                or account.get("provider") != "local" or not valid_owner(account.get("id"))):
+            raise UserSyncError("AuthPlane account ownership mismatch")
         return account
 
     def disable(account):
@@ -101,7 +105,7 @@ def sync_users(path, users, key):
                 record["pending"] = pending
                 save()
             if pending["fingerprint"] != fingerprint or pending["email"] != entry["email"]:
-                raise ValueError("restore the interrupted YAML credentials and retry before changing them")
+                raise UserSyncError("restore the interrupted YAML credentials and retry before changing them")
             replacement = next((account for account in accounts if account["name"] == pending["marker"]), None)
             if old:
                 disable(old)
@@ -113,7 +117,7 @@ def sync_users(path, users, key):
                                                 "password": password.decode("utf-8"), "role": "user"})
             current = checked(replacement, pending["marker"])
             if current["email"] != entry["email"]:
-                raise ValueError("AuthPlane returned an unexpected managed account email")
+                raise UserSyncError("AuthPlane returned an unexpected managed account email")
             records[name] = {"id": current["id"], "marker": pending["marker"], "fingerprint": fingerprint}
             save()
         else:

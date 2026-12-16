@@ -8,7 +8,7 @@ import re
 import sqlite3
 from typing import Protocol
 
-from .core import NAME, Rejected
+from .core import NAME, Rejected, valid_owner
 
 SECRET_PARTS = {"authorization", "password", "passwd", "secret", "token", "cookie",
                 "credential", "credentials", "apikey", "privatekey"}
@@ -60,7 +60,7 @@ class SourceRecord:
 
 def envelope(owner, source, record):
     """Construct a sanitized producer envelope."""
-    if not all(valid_id(value) for value in (owner, source, record.kind, record.native_id)):
+    if not valid_owner(owner) or not all(valid_id(value) for value in (source, record.kind, record.native_id)):
         raise Rejected(400)
     timestamp = record.timestamp
     if type(timestamp) is not str or not re.fullmatch(
@@ -101,7 +101,7 @@ class SourceRegistry:
         self._db.close()
 
     def register(self, owner, name, adapter: Source):
-        if (not valid_id(owner) or not valid_id(name) or (owner, name) in self._sources
+        if (not valid_owner(owner) or not valid_id(name) or (owner, name) in self._sources
                 or len(self._sources) >= 16):
             raise ValueError("invalid or duplicate source")
         self._sources[owner, name] = adapter

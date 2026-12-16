@@ -10,6 +10,13 @@ from typing import Protocol
 
 MAX_BODY = 2048
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+AUTHPLANE_SUBJECT = re.compile(r"[A-Za-z0-9_-]{22}\Z")
+
+
+def valid_owner(value):
+    """Accept Relay names and AuthPlane's opaque base64url subjects."""
+    return type(value) is str and bool(NAME.fullmatch(value) or AUTHPLANE_SUBJECT.fullmatch(value))
+
 
 
 class Rejected(ValueError):

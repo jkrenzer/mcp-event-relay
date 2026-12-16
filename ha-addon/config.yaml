@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.1.8"
+version: "0.1.9"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -8,6 +8,9 @@ boot: manual
 init: true
 host_network: false
 ingress: false
+map:
+  - type: app_config
+    read_only: false
 ports:
   8766/tcp: null
   9001/tcp: null
@@ -15,6 +18,7 @@ ports_description:
   9001/tcp: Optional private AuthPlane administration
   8766/tcp: Optional Relay edge for a separately configured HTTPS reverse proxy
 options:
+  log_level: notice
   auth_mode: disabled
   authplane: false
   authplane_admin_ui: false
@@ -44,6 +48,7 @@ options:
       websocket_url: ws://homeassistant:8123/api/websocket
       allowed_events: []
 schema:
+  log_level: list(debug|info|notice|warning|error)
   auth_mode: list(disabled|bearer|scoped_bearer|oauth)
   authplane: bool
   authplane_admin_ui: bool
@@ -52,7 +57,7 @@ schema:
   edge_mcp: bool
   resource: 'match(^(?:https://[a-zA-Z0-9.-]+(?::443)?/[a-zA-Z0-9._~/-]+)?$)'
   issuer: 'match(^(?:https://[a-zA-Z0-9.-]+(?::443)?)?$)'
-  owner: 'match(^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63})?$)'
+  owner: 'match(^(?:[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}|[-_][a-zA-Z0-9_-]{21})?$)'
   tunnel_id: 'match(^(?:tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32})?$)'
 
   relay_bearer: password?

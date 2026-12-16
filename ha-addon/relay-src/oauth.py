@@ -4,7 +4,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import NAME, Rejected
+from .core import NAME, Rejected, valid_owner
 
 SCOPE = "relay:events"
 TOKEN = re.compile(rb"[A-Za-z0-9._~+/-]+={0,2}")
@@ -52,7 +52,7 @@ class OAuthResource:
         self.metadata_url = metadata_url
         self.metadata_path = metadata_parts.path
         self.owners = {subject: frozenset(sources) for subject, sources in owners.items()}
-        if any(not NAME.fullmatch(subject) or subject == "synthetic"
+        if any(not valid_owner(subject) or subject == "synthetic"
                or any(not NAME.fullmatch(source) for source in sources)
                for subject, sources in self.owners.items()):
             raise ValueError("invalid owner or source grant")

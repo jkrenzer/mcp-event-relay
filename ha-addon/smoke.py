@@ -5,6 +5,7 @@ from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import time
 from urllib.parse import urlencode
 
 DATA = Path("/data")
+CONFIG = Path("/config")
 RELAY = 8765
 EDGE = 8766
 ISSUER = "https://issuer.relay.internal"
@@ -68,11 +70,10 @@ def main():
 
     def make_secret(name):
         value = secrets.token_hex(32)
-        (DATA / name).write_text(value, encoding="ascii")
+        (CONFIG / name).write_text(value, encoding="ascii")
         return value
 
     bearer = make_secret("relay-bearer")
-    (DATA / "authplane.yaml").write_text("{}\n", encoding="ascii")
     config = {"auth_mode": "bearer", "authplane": True, "edge_oauth": True, "edge_mcp": True,
               "resource": "https://" + RESOURCE_HOST + "/relay/mcp", "issuer": ISSUER}
     with app(config) as child:
@@ -84,6 +85,8 @@ def main():
                 break
             time.sleep(0.15)
         assert status == 200 and json.loads(body)["issuer"] == ISSUER
+        assert "relay:events" in json.loads(body)["scopes_supported"]
+        assert not (CONFIG / "authplane.yaml").exists()
         status, jwks = request(EDGE, "/.well-known/jwks.json", headers={"Host": "issuer.relay.internal"})
         assert status == 200
         for hidden in ("/admin", "/admin/ui/", "/ready", "/oauth/introspect", "/oauth/register"):
@@ -96,21 +99,18 @@ def main():
         del headers["Authorization"]
         assert request(EDGE, "/relay/mcp", method="POST", headers=headers, body=body)[0] == 401
         refused(8080)
-    private = DATA / "authplane-private"
-    files = [private / name for name in ("authplane-admin-key", "authplane-session-secret")]
+    files = [CONFIG / "authplane-generated" / name for name in ("authplane-admin-key", "authplane-session-secret")]
     first = [path.read_bytes() for path in files]
     assert first[0] != first[1] and all(len(value.strip()) == 64 for value in first)
     assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
     with app(config) as child:
         assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
     assert [path.read_bytes() for path in files] == first
-    print("PASS opt-in AuthPlane metadata/JWKS, authenticated MCP and generated secrets retained on restart",
+    print("PASS bundled AuthPlane without a config file, metadata/JWKS, authenticated MCP and generated secret persistence",
           flush=True)
     from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
     from jwt.algorithms import RSAAlgorithm
-    public = RSAAlgorithm.from_jwk(json.loads(jwks)["keys"][0])
-    (DATA / "issuer-public.pem").write_bytes(public.public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
     account = {"name": "local-tester", "email": "tester@relay.internal", "enabled": True,
                "password": secrets.token_hex(18), "sources": ["ha"], "events": ["relay.source.v1"]}
     oauth = config | {"auth_mode": "oauth", "oauth_users": [account],
@@ -121,24 +121,43 @@ def main():
                                  "events": ["relay.source.v1"]}]
     with app(explicit) as child:
         assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
-    print("PASS fresh instance with explicit OAuth grants and no managed users", flush=True)
+    print("PASS automatic signing key and explicit OAuth grants with no PEM files", flush=True)
 
-    pem_path = DATA / "issuer-public.pem"
-    public_pem = pem_path.read_bytes()
-    pem_path.unlink()
-    with app(explicit) as child:
-        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
-        assert not pem_path.exists()
-    print("PASS automatic signing key from bundled AuthPlane without creating a PEM", flush=True)
+    private_path = CONFIG / "issuer-private.pem"
+    public_path = CONFIG / "issuer-public.pem"
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = private.public_key()
+    public_path.write_bytes(public.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
 
-    pem_path.write_bytes(b"synthetic-invalid-pem")
-    (DATA / "options.json").write_text(json.dumps(explicit), encoding="utf-8")
-    failed = subprocess.run([sys.executable, "/relay/run.py"], capture_output=True, timeout=10)
-    assert failed.returncode == 1
-    assert b"must contain the matching AuthPlane RSA public key" in failed.stderr
-    assert b"synthetic-invalid-pem" not in failed.stderr
-    pem_path.write_bytes(public_pem)
-    print("PASS explicit PEM overrides JWKS and an invalid pin fails closed", flush=True)
+    def rejected_pair(expected, level):
+        (DATA / "options.json").write_text(json.dumps(explicit | {"log_level": level}), encoding="utf-8")
+        failed = subprocess.run([sys.executable, "/relay/run.py"], capture_output=True, timeout=10)
+        assert failed.returncode == 1
+        assert re.search(rb"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ERROR ", failed.stderr)
+        assert expected in failed.stderr and b"BEGIN PRIVATE KEY" not in failed.stderr
+        assert (b" DEBUG " in failed.stderr) == (level == "debug")
+
+    rejected_pair(b"supply both issuer-private.pem and issuer-public.pem", "notice")
+    private_path.write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                    serialization.NoEncryption()))
+    private_path.chmod(0o600)
+    os.chown(private_path, 1000, 1000)
+    public_path.write_bytes(b"synthetic-invalid-pem")
+    rejected_pair(b"provide readable unencrypted RSA private and public PEM files", "debug")
+    unrelated = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+    public_path.write_bytes(unrelated.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    rejected_pair(b"provide a matching RSA key pair", "debug")
+    public_path.write_bytes(public.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    for _ in range(2):
+        with app(explicit | {"log_level": "debug"}) as child:
+            assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+            status, body = request(EDGE, "/.well-known/jwks.json", headers={"Host": "issuer.relay.internal"})
+            assert status == 200
+            assert RSAAlgorithm.from_jwk(json.loads(body)["keys"][0]).public_numbers() == public.public_numbers()
+    print("PASS missing/mismatched PEM rejection, paired key import across restart and log filtering", flush=True)
     admin_headers = {"Authorization": "Bearer " + first[0].decode().strip()}
     def accounts():
         status, body = request(9001, "/admin/users", headers=admin_headers)

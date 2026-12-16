@@ -11,6 +11,7 @@ from event_relay.mcp_test import EventEndpoint, handler_for
 from event_relay.scoped_bearer import ScopedBearer
 from event_relay.oauth import OAuthResource, Principal
 from event_relay.oauth_preflight import example
+from event_relay.sources import SourceRecord, envelope
 
 
 def memory_request(handler_type, path, body, headers):
@@ -176,11 +177,16 @@ class SessionWebhookEndToEnd(unittest.TestCase):
 class ScopedBearerEndToEnd(unittest.TestCase):
     def test_oauth_grant_filters_event_discovery_and_dispatch(self):
         fixture = example()
-        owner = "fixture-owner"
+        owner = "_fixture-subject-12345"
+        record = SourceRecord("relay_test", "fixture-event", "2026-01-01T00:00:00Z", {})
+        payload, _ = envelope(owner, "ha", record)
+        self.assertEqual(payload["source"], "ha")
+        with self.assertRaises(Rejected):
+            envelope("../unsafe", "ha", record)
         access = OAuthResource(
             issuer=fixture["issuer"], resource=fixture["resource"], metadata_url=fixture["metadata_url"],
             owners={owner: {"ha"}}, event_grants={owner: {"relay.source.v1"}},
-            introspect=lambda token: fixture["claims"] if token == "synthetic-oauth" else {},
+            introspect=lambda token: (fixture["claims"] | {"sub": owner}) if token == "synthetic-oauth" else {},
         )
         endpoint = EventEndpoint(":memory:", oauth=access)
         self.addCleanup(endpoint.db.close)

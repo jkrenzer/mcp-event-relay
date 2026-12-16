@@ -28,7 +28,8 @@ def validate_manifest():
     assert data["host_network"] is False and data["ingress"] is False
     assert data["ports"] == {"8766/tcp": None, "9001/tcp": None}
     assert set(data["ports"]) == set(data["ports_description"])
-    assert not set(data) & {"privileged", "full_access", "map", "host_pid", "docker_api",
+    assert data["map"] == [{"type": "app_config", "read_only": False}]
+    assert not set(data) & {"privileged", "full_access", "host_pid", "docker_api",
                             "hassio_api", "homeassistant_api", "devices"}
     options, schema = data["options"], data["schema"]
     assert options.keys() == schema.keys()
@@ -48,6 +49,8 @@ def validate_manifest():
                 assert value == [], key
         elif rule.startswith("match(") and rule.endswith(")"):
             assert value == "" and re.fullmatch(rule[6:-1], value), key
+        elif rule == "list(debug|info|notice|warning|error)":
+            assert value == "notice", key
         elif rule == "list(disabled|bearer|scoped_bearer|oauth)":
             assert value == "disabled", key
         else:
@@ -68,6 +71,12 @@ def validate_manifest():
     with TemporaryDirectory() as work, patch.object(run, "DATA", Path(work)):
         (Path(work) / "options.json").write_text(json.dumps(options), encoding="utf-8")
         assert all(run.options()[key] == value for key, value in options.items())
+        config_dir = Path(work) / "config"
+        config_dir.mkdir()
+        with patch.object(run, "CONFIG", config_dir):
+            (config_dir / "relay-bearer").write_bytes(b"c" * 32)
+            (Path(work) / "relay-bearer").write_bytes(b"l" * 32)
+            assert run.secret(options, "relay-bearer") == b"c" * 32
         private = Path(work) / "authplane-private"
         private.mkdir()
         (Path(work) / "relay-bearer").write_bytes(b"f" * 32)
@@ -118,6 +127,18 @@ def validate_manifest():
                 pass
             else:
                 raise AssertionError(f"invalid option combination accepted: {tuple(changes)}")
+        # AuthPlane subjects are opaque and can begin with base64url punctuation.
+        managed = {"fixture-user": {"enabled": True, "email": "user@example.invalid", "password": b"synthetic"}}
+        subject = "-fixture-subject-12345"
+        def admin_fixture(_key, method, _path, body):
+            if method == "GET":
+                return []
+            assert method == "POST"
+            return {"id": subject, "name": body["name"], "email": body["email"],
+                    "role": "user", "provider": "local", "status": "active"}
+        with patch("authplane_users.admin_request", side_effect=admin_fixture):
+            subjects, blocked = run.sync_users(Path(work) / "managed-users.json", managed, "synthetic")
+        assert subjects == {"fixture-user": subject} and blocked == set()
         wrong_event = {"name": "chatgpt", "email": "test@example.invalid", "enabled": False,
                        "sources": ["homeassistant"], "events": ["relay_test"]}
         cases = [

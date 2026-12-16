@@ -2,21 +2,23 @@
 import base64
 from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPException
+from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import secrets
 import signal
 import subprocess
-from tempfile import NamedTemporaryFile
-from time import monotonic, sleep
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from time import gmtime, monotonic, sleep
 from urllib.parse import quote_plus, urlencode
 
-from authplane_users import sync_users
+from authplane_users import UserSyncError, sync_users
 from edge import start_edge
 from event_relay.callback_policy import CallbackPolicy
-from event_relay.core import NAME, Rejected, load_object, unique_object
+from event_relay.core import NAME, Rejected, load_object, unique_object, valid_owner
 from event_relay.oauth import OAuthResource
 from event_relay.oauth_tunnel_discovery import LOCAL_ORIGIN, METADATA, reviewed_url
 from event_relay.private_runtime import private_runtime
@@ -27,9 +29,27 @@ from event_relay.sources import Feed, SourceRegistry
 from event_relay.transport_ha import SUPERVISOR_HA_WS, open_ha_subscription, validate_ha_url
 
 DATA = Path("/data")
+CONFIG = Path("/config")
 RELAY_PORT = 8765
 AUTH_PORT = 9000
 LIMIT = 16_384
+
+
+NOTICE = 25
+logging.addLevelName(NOTICE, "NOTICE")
+LOG_LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "notice": NOTICE,
+              "warning": logging.WARNING, "error": logging.ERROR}
+LOG = logging.getLogger("relay")
+
+
+def configure_logging(level):
+    formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S")
+    formatter.converter = gmtime
+    handler = logging.StreamHandler()
+    handler.setFormatter(formatter)
+    LOG.handlers[:] = [handler]
+    LOG.setLevel(LOG_LEVELS[level])
+    LOG.propagate = False
 
 
 class AppConfigError(ValueError):
@@ -71,12 +91,30 @@ CREDENTIALS = {
 }
 
 
-def generated_secret(name):
-    target = DATA / "authplane-private" / name
+def operator_file(name):
+    """Prefer a user-supplied file, retaining the original path for upgrades."""
+    for directory in (CONFIG, DATA):
+        candidate = directory / name
+        if candidate.is_symlink():
+            raise AppConfigError("Configuration file references must point to regular files, without symlinks.")
+        if candidate.exists():
+            if not candidate.is_file():
+                raise AppConfigError("Configuration file references must point to regular files.")
+            return candidate
+    return CONFIG / name
+
+
+def generated_directory():
+    return CONFIG / "authplane-generated" if CONFIG.is_dir() else DATA / "authplane-private"
+
+
+def write_generated_file(target, contents):
+    if target.is_symlink():
+        raise AppConfigError("Generated credentials must be stored as regular files, without symlinks.")
     if not target.exists():
         with NamedTemporaryFile(dir=target.parent, delete=False) as pending:
             temporary = Path(pending.name)
-            pending.write(secrets.token_hex(32).encode("ascii") + b"\n")
+            pending.write(contents)
             pending.flush()
             os.fsync(pending.fileno())
         try:
@@ -85,7 +123,21 @@ def generated_secret(name):
             pass
         finally:
             temporary.unlink()
+    if target.is_symlink() or not target.is_file() or target.stat().st_mode & 0o077:
+        raise AppConfigError("Generated credential file must be regular and readable only by its owner.")
     return target
+
+
+def generated_secret(name):
+    target = generated_directory() / name
+    legacy = DATA / "authplane-private" / name
+    if target.exists() or target.is_symlink():
+        return write_generated_file(target, b"")
+    if target != legacy and (legacy.exists() or legacy.is_symlink()):
+        contents = read_bounded(write_generated_file(legacy, b""), 258)
+    else:
+        contents = secrets.token_hex(32).encode("ascii") + b"\n"
+    return write_generated_file(target, contents)
 
 
 def selected_credential(entry, inline, reference, location="Credential"):
@@ -93,7 +145,7 @@ def selected_credential(entry, inline, reference, location="Credential"):
     if (type(value) is not str or type(name) is not str or bool(value) == bool(name)
             or name and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)):
         raise AppConfigError(
-            f"{location}: supply either {inline} or {reference}. A private file must be a filename under /data."
+            f"{location}: supply either {inline} or {reference}. A private file must be a filename in the App configuration folder."
         )
     return value, name
 
@@ -102,9 +154,9 @@ def credential_bytes(entry, inline, reference, maximum):
     value, name = selected_credential(entry, inline, reference)
     if value:
         return value.encode("ascii")
-    path = DATA / name
-    if path.is_symlink() or not path.is_file():
-        raise AppConfigError(f"{reference}: the selected private file is missing or is not a regular file under /data.")
+    path = operator_file(name)
+    if not path.is_file():
+        raise AppConfigError(f"{reference}: the selected private file is missing from the App configuration folder.")
     return read_bounded(path, maximum + 2).rstrip(b"\r\n")
 
 
@@ -129,7 +181,10 @@ def structured_settings(config):
             if group == "bearer_grants":
                 fields |= {"token", "token_file"}
                 selected_credential(grant, "token", "token_file", location)
-            if (grant.keys() - fields or type(owner) is not str or not NAME.fullmatch(owner)
+            identity_ok = valid_owner(owner) if group == "oauth_grants" else (
+                type(owner) is str and NAME.fullmatch(owner)
+            )
+            if (grant.keys() - fields or not identity_ok
                     or owner == "synthetic" or owner in identities):
                 raise ValueError("invalid or duplicate grant identity")
             checked_grant(grant, location)
@@ -167,7 +222,7 @@ def structured_settings(config):
                 or type(entry.get("name")) is not str or not NAME.fullmatch(entry["name"])
                 or type(entry.get("enabled")) is not bool
                 or type(entry.get("owner", "")) is not str
-                or entry.get("owner") and not NAME.fullmatch(entry["owner"])
+                or entry.get("owner") and not valid_owner(entry["owner"])
                 or entry.get("owner") == "synthetic"
                 or any(type(entry.get(key, "")) is not str for key in ("websocket_url", "callback_url"))
                 or entry.get("owner") and config["owner"] not in ("", entry["owner"])):
@@ -212,13 +267,13 @@ def secret(config, name, *, minimum=32, maximum=256, generate=False):
     elif configured:
         value = configured.encode("ascii")
     else:
-        path = DATA / name
+        path = operator_file(name)
         if generate and not path.exists():
             path = generated_secret(name)
         try:
             value = read_bounded(path, maximum + 2).rstrip(b"\r\n")
         except OSError:
-            raise AppConfigError(f"{key}: enter the credential or provide a readable /data/{name} file.") from None
+            raise AppConfigError(f"{key}: enter the credential or provide a readable {name} file in the App configuration folder.") from None
     if not minimum <= len(value) <= maximum or any(not 33 <= char <= 126 for char in value):
         raise AppConfigError(f"{key}: the credential is invalid. Check its length and remove surrounding spaces.")
     return value
@@ -226,7 +281,7 @@ def secret(config, name, *, minimum=32, maximum=256, generate=False):
 
 def options():
     data = json.loads(read_bounded(DATA / "options.json", LIMIT), object_pairs_hook=unique_object)
-    modes = {"auth_mode": "disabled", "authplane": False, "authplane_admin_ui": False, "tunnel": False,
+    modes = {"log_level": "notice", "auth_mode": "disabled", "authplane": False, "authplane_admin_ui": False, "tunnel": False,
              "edge_oauth": False, "edge_mcp": False, "resource": "", "issuer": "",
              "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": [],
              "ha_websocket_url": "", "ha_callback_url": "", "bearer_sources": [], "bearer_events": [],
@@ -238,6 +293,8 @@ def options():
         if type(value) is not type(modes[field]):
             raise AppConfigError(f"option {field} has the wrong type for the App schema.")
     config = modes | data
+    if config["log_level"] not in LOG_LEVELS:
+        raise AppConfigError("Log level: choose debug, info, notice, warning or error.")
     structured_settings(config)
     mode = config["auth_mode"]
     if mode not in ("disabled", "bearer", "scoped_bearer", "oauth"):
@@ -262,7 +319,7 @@ def options():
         if issuer.path:
             raise AppConfigError("Canonical OAuth issuer: use the HTTPS origin without a path or trailing slash.")
     if (config["owner"] or mode == "oauth" and not (config["oauth_grants"] or config["oauth_users"])) and (
-        not NAME.fullmatch(config["owner"]) or config["owner"] == "synthetic"
+        not valid_owner(config["owner"]) or config["owner"] == "synthetic"
     ):
         raise AppConfigError("Existing account subject: enter the issuer-assigned subject or configure an OAuth user or grant.")
     if (config["tunnel"] or config["tunnel_id"]) and not re.fullmatch(r"tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}", config["tunnel_id"]):
@@ -320,23 +377,61 @@ def bundled_issuer_pem(provider):
     raise AppConfigError("OAuth signing key: bundled AuthPlane's local JWKS did not become ready. Check AuthPlane startup.")
 
 
-def issuer_verifier(provider):
+def prepare_issuer_keys(default_path, private_state):
+    private_file = operator_file("issuer-private.pem")
+    public_file = operator_file("issuer-public.pem")
+    provided = private_file.is_file(), public_file.is_file()
+    if not any(provided):
+        message = ("No issuer PEM files supplied. AuthPlane will reuse its stored signing key "
+                   "or generate its own if none exists.")
+        LOG.log(NOTICE, message)
+        return default_path, None
+    if not all(provided) or private_file.parent != public_file.parent:
+        raise AppConfigError("OAuth signing keys: supply both issuer-private.pem and issuer-public.pem, or remove both.")
+    if private_file.stat().st_mode & 0o077:
+        raise AppConfigError("OAuth signing keys: restrict issuer-private.pem to its owner (mode 0600 or 0400).")
+
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+
     try:
-        pem = read_bounded(DATA / "issuer-public.pem", 4096)
-    except FileNotFoundError:
-        if provider is None or (DATA / "issuer-public.pem").is_symlink():
-            raise AppConfigError("OAuth signing key: install the trusted AuthPlane public key at /data/issuer-public.pem.") from None
-        pem = bundled_issuer_pem(provider)
-    except OSError:
-        raise AppConfigError("OAuth signing key: make /data/issuer-public.pem readable by the Relay runtime user.") from None
-    except ValueError:
-        raise AppConfigError("OAuth signing key: /data/issuer-public.pem must contain one public key within 4096 bytes.") from None
+        private_key = serialization.load_pem_private_key(read_bounded(private_file, 8192), password=None)
+        public_key = serialization.load_pem_public_key(read_bounded(public_file, 4096))
+    except (OSError, ValueError, TypeError, UnsupportedAlgorithm):
+        raise AppConfigError("OAuth signing keys: provide readable unencrypted RSA private and public PEM files.") from None
+    if (not isinstance(private_key, RSAPrivateKey) or not isinstance(public_key, RSAPublicKey)
+            or not 2048 <= public_key.key_size <= 4096
+            or private_key.public_key().public_numbers() != public_key.public_numbers()):
+        raise AppConfigError("OAuth signing keys: provide a matching RSA key pair (2048 to 4096 bits).")
+    public_pem = public_key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    key_id = sha256(public_pem).hexdigest()
+    destination = private_state / ("imported-signing-" + key_id)
+    key_files = {
+        "current.pem": private_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                 serialization.NoEncryption()),
+        "current.kid": key_id.encode("ascii"),
+        "current.alg": b"RS256",
+    }
     try:
-        return AuthPlaneTokenVerifier(pem)
-    except ValueError:
-        raise AppConfigError(
-            "OAuth signing key: /data/issuer-public.pem must contain the matching AuthPlane RSA public key (2048 to 4096 bits)."
-        ) from None
+        if not destination.exists() and not destination.is_symlink():
+            with TemporaryDirectory(dir=private_state) as temporary:
+                staged = Path(temporary) / "key"
+                staged.mkdir(mode=0o700)
+                for name, value in key_files.items():
+                    write_generated_file(staged / name, value)
+                staged.rename(destination)
+        if destination.is_symlink() or not destination.is_dir() or destination.stat().st_mode & 0o077:
+            raise OSError("invalid private key directory")
+        for name, expected in key_files.items():
+            path = destination / name
+            if (path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077
+                    or read_bounded(path, 8192) != expected):
+                raise OSError("stored key material differs from imported pair")
+    except (OSError, ValueError):
+        raise AppConfigError("OAuth signing keys: could not initialize or verify the protected AuthPlane key store.") from None
+    LOG.log(NOTICE, "Using the supplied issuer signing key pair from protected AuthPlane storage.")
+    return destination, public_pem
 
 
 def local_introspection(client, password):
@@ -402,9 +497,17 @@ def startup_options():
                 if private.is_symlink() or private.stat().st_mode & 0o077:
                     raise ValueError("invalid AuthPlane private data directory")
                 os.chown(private, account.pw_uid, account.pw_gid)
+                generated = generated_directory()
+                if generated != private:
+                    generated.mkdir(mode=0o700, exist_ok=True)
+                    if generated.is_symlink() or not generated.is_dir() or generated.stat().st_mode & 0o077:
+                        raise AppConfigError("The authplane-generated configuration folder must be a private directory.")
+                    os.chown(generated, account.pw_uid, account.pw_gid)
             os.setgroups([])
             os.setgid(account.pw_gid)
             os.setuid(account.pw_uid)
+        except AppConfigError:
+            raise
         except (KeyError, OSError, ValueError):
             raise SystemExit("Cannot switch to the unprivileged Relay runtime user") from None
     return config
@@ -412,6 +515,8 @@ def startup_options():
 
 def run():
     config = startup_options()
+    configure_logging(config["log_level"])
+    LOG.debug("Options validated. Authentication mode=%s", config["auth_mode"])
     for option, binary in (("authplane", "/opt/authplane/authserver"),
                            ("tunnel", "/usr/local/bin/tunnel-client")):
         if config[option] and not Path(binary).is_file():
@@ -433,16 +538,22 @@ def run():
         managed = {}
         subjects = {}
         blocked = set()
+        issuer_pem = None
+        imported_public = None
         if config["authplane"]:
-            provider_config = DATA / "authplane.yaml"
-            if not provider_config.is_file():
-                raise AppConfigError("Run private AuthPlane: provide the reviewed configuration at /data/authplane.yaml.")
+            provider_config = operator_file("authplane.yaml")
+            custom_provider_config = provider_config.is_file()
+            if custom_provider_config and not os.access(provider_config, os.R_OK):
+                raise AppConfigError("Run private AuthPlane: make authplane.yaml readable by the Relay runtime user.")
             private = DATA / "authplane-private"
             private.mkdir(mode=0o700, exist_ok=True)
             if private.is_symlink() or private.stat().st_mode & 0o077:
                 raise ValueError("invalid AuthPlane private data directory")
             state_dir = DATA if any((DATA / name).exists() for name in
                                     ("authplane.sqlite", "authplane-signing.pem")) else private
+            signing_path, imported_public = prepare_issuer_keys(state_dir / "authplane-signing.pem", private)
+            LOG.debug("Starting bundled AuthPlane with %s resource configuration.",
+                      "operator-supplied" if custom_provider_config else "App")
             env = {
                 "PATH": os.defpath, "HOME": str(DATA), "AUTHPLANE_SERVER_ISSUER": config["issuer"],
                 "AUTHPLANE_SERVER_ADDRESS": "127.0.0.1:9000",
@@ -452,16 +563,27 @@ def run():
                 "AUTHPLANE_SESSION_SECRET": secret(config, "authplane-session-secret", generate=True).decode("ascii"),
                 "AUTHPLANE_SESSION_SECURE": "true", "AUTHPLANE_STORAGE_DRIVER": "sqlite",
                 "AUTHPLANE_STORAGE_SQLITE_PATH": str(state_dir / "authplane.sqlite"),
-                "AUTHPLANE_SIGNING_KEY_PATH": str(state_dir / "authplane-signing.pem"),
+                "AUTHPLANE_SIGNING_KEY_PATH": str(signing_path), "AUTHPLANE_SIGNING_KEY_STORE": "keyfile",
                 "AUTHPLANE_SIGNING_ALGORITHM": "RS256", "AUTHPLANE_DCR_MODE": "admin_only",
                 "AUTHPLANE_DCR_DEFAULT_TOKEN_EXPIRY": "2m", "AUTHPLANE_CIMD_ENABLED": "false",
                 "AUTHPLANE_TOKEN_EXCHANGE_ENABLED": "false", "AUTHPLANE_XAA_ENABLED": "false",
             }
+            provider_command = ["/opt/authplane/authserver"]
+            if custom_provider_config:
+                provider_command.extend(("--config", str(provider_config)))
+            elif config["resource"]:
+                env.update(AUTHPLANE_RESOURCE_URI=config["resource"], AUTHPLANE_RESOURCE_SCOPES="relay:events")
             provider = subprocess.Popen(
-                ["/opt/authplane/authserver", "--config", str(provider_config), "serve"],
+                [*provider_command, "serve"],
                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             children.append(provider)
             cleanup.callback(terminate, provider)
+            if mode == "oauth" or imported_public is not None:
+                LOG.debug("Checking the bundled AuthPlane loopback JWKS.")
+                issuer_pem = bundled_issuer_pem(provider)
+                if imported_public is not None and issuer_pem != imported_public:
+                    raise AppConfigError("OAuth signing keys: AuthPlane JWKS does not match the imported key pair.")
+            LOG.debug("Reconciling configured OAuth users.")
             for entry in config["oauth_users"]:
                 password = b""
                 if entry["enabled"]:
@@ -476,14 +598,16 @@ def run():
             try:
                 subjects, blocked = sync_users(private / "managed-users.json", managed,
                                                env["AUTHPLANE_ADMIN_API_KEY"])
-            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+            except UserSyncError as exc:
+                raise AppConfigError(str(exc)) from None
+            except (OSError, ValueError, HTTPException, KeyError, TypeError) as exc:
                 status = provider.poll()
                 if status is not None:
                     raise AppConfigError(
-                        f"AuthPlane exited during startup (exit {status}). Check /data/authplane.yaml and private state."
+                        f"AuthPlane exited during startup (exit {status}). Check authplane.yaml in the App configuration folder and private state."
                     ) from None
                 raise AppConfigError(
-                    "AuthPlane user sync failed. Check the private admin key, managed-user state, "
+                    f"AuthPlane user sync failed ({type(exc).__name__}). Check the private admin key, managed-user state, "
                     "and whether a configured sign-in email already exists."
                 ) from None
         if mode == "oauth":
@@ -505,7 +629,7 @@ def run():
                 owners=owners, event_grants=event_grants,
                 introspect=local_introspection(secret(config, "introspection-client-id", minimum=8).decode("ascii"),
                                                secret(config, "introspection-client-secret").decode("ascii")),
-                verify_token=issuer_verifier(provider),
+                verify_token=AuthPlaneTokenVerifier(issuer_pem),
             )
         elif mode == "scoped_bearer":
             if config["bearer_grants"]:
@@ -516,7 +640,7 @@ def run():
                 grants = [{"owner": config["owner"], "token": secret(config, "relay-bearer").decode("ascii"),
                            "sources": config["bearer_sources"], "events": config["bearer_events"]}]
             else:
-                grants = json.loads(read_bounded(DATA / "bearer-grants.json", LIMIT), object_pairs_hook=unique_object)
+                grants = json.loads(read_bounded(operator_file("bearer-grants.json"), LIMIT), object_pairs_hook=unique_object)
             oauth = ScopedBearer(grants)
 
         else:
@@ -529,7 +653,7 @@ def run():
         if ha_active:
             settings = {"websocket": config["ha_websocket_url"], "callback": config["ha_callback_url"]}
             if not settings["callback"] and not input_config:
-                settings = json.loads(read_bounded(DATA / "ha-source.json", LIMIT), object_pairs_hook=unique_object)
+                settings = json.loads(read_bounded(operator_file("ha-source.json"), LIMIT), object_pairs_hook=unique_object)
             if type(settings) is not dict or set(settings) != {"websocket", "callback"}:
                 raise ValueError("expected approved HA WebSocket and callback URLs")
             approved_callback = settings["callback"]
@@ -557,6 +681,7 @@ def run():
             if config["edge_oauth"] or config["edge_mcp"]:
                 start_edge(cleanup, config)
             if config["tunnel"]:
+                LOG.debug("Starting the configured Secure MCP Tunnel on loopback.")
                 env = {"PATH": os.defpath, "HOME": str(DATA), "MCP_SERVER_URL": "http://127.0.0.1:8765/mcp",
                        "CONTROL_PLANE_TUNNEL_ID": config["tunnel_id"], "HEALTH_LISTEN_ADDR": "127.0.0.1:8080"}
                 env["CONTROL_PLANE_API_KEY"] = secret(config, "tunnel-runtime-key").decode("ascii")
@@ -572,18 +697,28 @@ def run():
                     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 children.append(tunnel)
                 cleanup.callback(terminate, tunnel)
-            print("Relay app ready on container loopback", flush=True)
+            LOG.log(NOTICE, "Relay app ready on container loopback")
             while all(child.poll() is None for child in children):
                 server.handle_request()
                 if feed is not None:
                     feed.step(monotonic(), accept)
-            raise SystemExit("optional app process exited")
+            status = next(child.returncode for child in children if child.returncode is not None)
+            raise AppConfigError(f"An optional App process exited (status {status}). Check its configuration.")
 
 
 if __name__ == "__main__":
+    configure_logging("notice")
     try:
         run()
     except AppConfigError as exc:
-        raise SystemExit(f"Relay configuration: {exc}") from None
-    except (OSError, ValueError, Rejected):
-        raise SystemExit("Relay startup: check private files, OAuth settings and network configuration.") from None
+        LOG.error("Relay configuration: %s", exc)
+        raise SystemExit(1) from None
+    except (OSError, ValueError, Rejected) as exc:
+        LOG.debug("Startup failed with exception type %s.", type(exc).__name__)
+        LOG.error("Relay startup: check private files, OAuth settings and network configuration.")
+        raise SystemExit(1) from None
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            LOG.error("%s", exc.code)
+            raise SystemExit(1) from None
+        raise

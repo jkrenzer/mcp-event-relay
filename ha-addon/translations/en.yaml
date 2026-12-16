@@ -1,10 +1,13 @@
 configuration:
+  log_level:
+    name: Log level
+    description: Notice shows startup and important changes. Debug adds troubleshooting stages without printing credentials.
   auth_mode:
     name: Relay authentication
-    description: Disabled denies all MCP requests. Bearer requires the private relay-bearer file. OAuth requires AuthPlane and an issuer, resource and authorized subject.
+    description: Disabled denies all MCP requests. Bearer requires the private relay-bearer file. OAuth uses bundled AuthPlane and requires its HTTPS issuer, the MCP resource and an authorized subject.
   authplane:
     name: Run private AuthPlane
-    description: Off by default. Set up the AuthPlane issuer in /data/authplane.yaml before starting.
+    description: Off by default. Uses the issuer and resource below. Relay loads the public signing key automatically. Leave both issuer PEM files absent for automatic signing keys, or provide a matching private and public pair.
   authplane_admin_ui:
     name: Expose AuthPlane administration on the private app network
     description: Off by default. Enables the admin API and UI on app-network port 9001. For a trusted private proxy only.
@@ -22,7 +25,7 @@ configuration:
     description: Use the same HTTPS URL, including its path, in Relay, AuthPlane and the ChatGPT OAuth Resource field.
   issuer:
     name: Canonical OAuth issuer
-    description: Use the HTTPS address of the AuthPlane login service, with no path or trailing slash.
+    description: Use the HTTPS address of the bundled AuthPlane login service, with no path or trailing slash. Enter a URL here. The signing key is loaded separately.
   owner:
     name: Existing account subject (single-owner setup)
     description: Leave blank when using managed OAuth users or OAuth subject grants. Otherwise enter the issuer-assigned subject. For a single scoped Bearer grant, enter its owner name.
@@ -31,13 +34,13 @@ configuration:
     description: Identifier of the approved test tunnel. Enter the key in the private runtime file, never in this field.
   relay_bearer:
     name: Relay bearer token
-    description: "Paste the private Relay token here or store it in /data/relay-bearer."
+    description: "Paste the private Relay token here or store it in /config/relay-bearer."
   introspection_client_id:
     name: AuthPlane introspection client ID
-    description: "Use the ID of Relay's private AuthPlane client for token checks, or /data/introspection-client-id. The ChatGPT client has its own ID."
+    description: "Use the ID of Relay's private AuthPlane client for token checks, or /config/introspection-client-id. The ChatGPT client has its own ID."
   introspection_client_secret:
     name: AuthPlane introspection client secret
-    description: "Use the secret of Relay's private AuthPlane client for token checks, or /data/introspection-client-secret."
+    description: "Use the secret of Relay's private AuthPlane client for token checks, or /config/introspection-client-secret."
   authplane_admin_key:
     name: AuthPlane admin API key
     description: "Leave blank to reuse the private file or generate a key on first AuthPlane startup. Used only for private administration and user provisioning."
@@ -46,7 +49,7 @@ configuration:
     description: "Leave blank to reuse the private file or generate a secret on first AuthPlane startup. Used to protect browser login sessions."
   tunnel_runtime_key:
     name: OpenAI tunnel runtime key
-    description: "Use the runtime key scoped to this OpenAI tunnel, or store it in /data/tunnel-runtime-key."
+    description: "Use the runtime key scoped to this OpenAI tunnel, or store it in /config/tunnel-runtime-key."
   bearer_sources:
     name: Scoped bearer source names
     description: Enter the source name from Event input modules, such as homeassistant.
@@ -65,7 +68,7 @@ configuration:
         description: "Enter the secret here or use the file field. Do not enter both."
       file:
         name: "Private credential file"
-        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
+        description: "Specify a filename in the App configuration folder. Use either this file or the corresponding inline credential."
   bearer_grants:
     name: Bearer identity grants
     description: Bind a token or token file to an owner and exact sources and MCP events.
@@ -78,7 +81,7 @@ configuration:
         description: "Enter the token here or use the file field."
       token_file:
         name: "Private token file"
-        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
+        description: "Specify a filename in the App configuration folder. Use either this file or the corresponding inline credential."
       sources:
         name: "Allowed sources"
         description: "Enter the exact name from Event input modules, such as homeassistant."
@@ -116,7 +119,7 @@ configuration:
         description: "Use 12 to 72 UTF-8 bytes here or use a password file. A password change requires signing in again."
       password_file:
         name: "Private password file"
-        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
+        description: "Specify a filename in the App configuration folder. Use either this file or the corresponding inline credential."
       sources:
         name: "Allowed sources"
         description: "Enter the exact name from Event input modules, such as homeassistant."
@@ -153,7 +156,7 @@ configuration:
         description: "Use a token from your Home Assistant profile or use a token file. This is separate from the Relay bearer token."
       token_file:
         name: "Private HA token file"
-        description: "Specify a filename under /data. Use either this file or the corresponding inline credential."
+        description: "Specify a filename in the App configuration folder. Use either this file or the corresponding inline credential."
 network:
   8766/tcp: Disabled by default. Enable a host mapping only for a separately restricted proxy.
   9001/tcp: Disabled by default. Keep off unless using a restricted private administration path.
