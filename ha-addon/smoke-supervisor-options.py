@@ -11,7 +11,9 @@ import time
 assert os.geteuid() == 0
 assert set(os.listdir("/sys/class/net")) == {"lo"}
 options = Path("/data/options.json")
-options.parent.chmod(0o700)
+# The runtime needs to traverse /data to reach its private owned subfolders;
+# only Supervisor's options file itself must remain root-readable only.
+options.parent.chmod(0o711)
 options.write_text(json.dumps({
     "auth_mode": "disabled", "authplane": False, "tunnel": False,
     "edge_oauth": False, "edge_mcp": False, "resource": "", "issuer": "",

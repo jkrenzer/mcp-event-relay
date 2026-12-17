@@ -6,3 +6,4 @@
 !relay-src/
 !relay-src/*.py
 !authplane_users.py
+!authplane_clients.py

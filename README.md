@@ -1,15 +1,20 @@
-# Synthetic event relay pilot
+# Event Relay
 
-This is a data-only in-process authenticated local intake slice. It opens no
-socket and forwards to no URL. Call `Relay.intake(body, token)` with UTF-8 JSON;
-the integer result uses HTTP-like status semantics for future adapters. The
-only receiver is an in-memory mock. Neither payloads nor outcomes execute
-commands, grant approvals, or invoke tools. Do not connect this prototype to
-real hooks, Home Assistant, subscriptions or callbacks.
+Event Relay contains a bounded data-only core, an opt-in Home Assistant App,
+and local synthetic fixtures. The App starts deny-by-default: authentication,
+HA event listening, direct edge listeners, AuthPlane administration, and the
+tunnel are independently opt-in. Event contents are untrusted data; they never
+execute commands, grant approvals, or invoke tools.
+
+The core intake fixture opens no socket and forwards to no URL. The App runtime
+is a separate package with authenticated MCP, persistent owner-scoped
+subscriptions, bounded source adapters, and signed callback delivery. See the
+[App setup and operation guide](ha-addon/DOCS.md) and
+[test runbook](RELAY-TEST-RUNBOOK.md) before enabling any input.
 
 ## Home Assistant test app
 
-Event Relay is available as an amd64 or aarch64 test app for a disposable Home Assistant OS test instance. The repository build starts in deny-by-default mode and offers opt-in local bearer testing. The repository app includes optional AuthPlane and HA event subscriptions. The private full image also includes Secure MCP Tunnel. See [app setup and operation](ha-addon/DOCS.md).
+Event Relay is available for amd64 and aarch64 Home Assistant OS test instances. The App package includes optional AuthPlane, HA WebSocket event intake, and the Secure MCP Tunnel client. All remain off by default. See [app setup and operation](ha-addon/DOCS.md).
 
 <!-- HA-APP-LINKS:START -->
 [![Add the Event Relay repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjkrenzer%2Fmcp-event-relay.git%23relay-app-test)
@@ -18,7 +23,7 @@ Event Relay is available as an amd64 or aarch64 test app for a disposable Home A
 
 Copy the ha-addon directory into the test instance's local_apps directory and reload the app store before opening the local app button. Select the disposable test instance in My Home Assistant. For repository installation, use Add Repository first and then open Event Relay to install it. The buttons use the configured GitHub URL. The Supervisor must be able to fetch the repository from the test guest.
 
-## Verify
+## Verify the core
 
 Target: project-local Python 3.14 and editable Poetry packaging:
 
@@ -28,12 +33,11 @@ poetry install
 poetry run python check.py
 ```
 
-No third-party runtime dependencies. The Poetry build backend is pinned to
-published poetry-core 2.3.0. Poetry and Python
-3.14 were unavailable in this session. Fallback verification uses a local venv
-created with installed Python 3.13.14 and `.venv/Scripts/python.exe check.py`.
-Editable installation, Python 3.14, container build, and Poetry resolution are
-unverified. Do not treat fallback tests as target-runtime verification.
+The core is standard-library based. The current unit suite also checks the App
+configuration, source adapters, OAuth boundaries, signed callback lifecycle,
+and managed AuthPlane clients. A 3.13 local run is a regression check; the
+packaged ARM64 smoke is reported separately in the runbook. Neither substitutes
+for a Supervisor install or live ChatGPT connection test.
 
 ## Contract and limits
 
@@ -70,10 +74,11 @@ forwarder is provided. Event identifiers and outcomes are data only.
 
 ## Adapter and tooling gates
 
-Keep the core independent: a slim Home Assistant custom integration can own
-intake/lifecycle and a receiver adapter first; a standalone/add-on lifecycle
-can follow. Neither is implemented or contacted. Evaluate mcp-webhook-events
-as a design candidate separately; it is not a runtime dependency here.
+The core remains framework-independent. The Home Assistant App provides the
+first packaged lifecycle and HA source adapter. A separate Home Assistant
+custom integration and standalone adapter remain future options. Evaluate
+mcp-webhook-events as a design candidate separately; it is not a runtime
+dependency here.
 
 A Copilot `agentStop` signal is not proof of success. Verify actual future hook
 semantics, cancellation behavior and payload version against the owning

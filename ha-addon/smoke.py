@@ -208,7 +208,9 @@ def main():
     from jwt.algorithms import RSAAlgorithm
     account = {"name": "local-tester", "email": "tester@relay.internal", "enabled": True,
                "password": secrets.token_hex(18), "sources": ["ha"], "events": ["relay.source.v1"]}
-    oauth = config | {"auth_mode": "oauth", "oauth_users": [account]}
+    oauth_client = {"name": "chatgpt-web", "enabled": True, "remove": False,
+                    "redirect_uris": ["https://chatgpt.example.invalid/connector/oauth/test"]}
+    oauth = config | {"auth_mode": "oauth", "oauth_users": [account], "oauth_clients": [oauth_client]}
     explicit = {key: value for key, value in oauth.items() if key != "oauth_users"} | {
         "introspection_client_id": "fixture-client",
         "introspection_client_secret": secrets.token_hex(32),
@@ -327,6 +329,25 @@ def main():
             users = accounts()
             assert len(users) == 1 and users[0]["email"] == account["email"]
             assert login(account["password"]) == 303
+            client_state_path = CONFIG / "authplane-generated" / "managed-oauth-clients.json"
+            client_state = json.loads(client_state_path.read_text(encoding="utf-8"))
+            managed_id = client_state["clients"]["chatgpt-web"]["client_id"]
+            client_status, client_body = request(9001, "/admin/clients/" + managed_id, headers=admin_headers)
+            assert client_status == 200
+            managed_client = json.loads(client_body)
+            assert re.fullmatch(r"Event Relay managed - chatgpt-web \[relay-[a-f0-9]{32}\]",
+                                managed_client["name"])
+            assert managed_client["registration_source"] == "admin"
+            assert managed_client["token_endpoint_auth_method"] == "none"
+            assert managed_client["grant_types"] == ["authorization_code"]
+            assert managed_client["response_types"] == ["code"]
+            assert managed_client["scope"] == "relay:events" and managed_client["status"] == "active"
+            assert managed_client["redirect_uris"] == oauth_client["redirect_uris"]
+            assert "client_secret" not in client_state_path.read_text(encoding="utf-8")
+            if _ == 0:
+                managed_client_id = managed_id
+            else:
+                assert managed_id == managed_client_id
             jwks_status, jwks_body = request(
                 EDGE, "/.well-known/jwks.json", headers={"Host": "issuer.relay.internal"})
             assert jwks_status == 200
@@ -342,6 +363,27 @@ def main():
                 assert users[0]["id"] == old_subject
                 assert login(account["password"]) == 303
     print("PASS automatic private introspection client creation, exact resource binding, authentication and restart reuse",
+          flush=True)
+    changed_client = oauth_client | {
+        "redirect_uris": ["https://chatgpt.example.invalid/connector/oauth/next"]}
+    with app(oauth | {"oauth_clients": [changed_client]}) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+        status, body = request(9001, "/admin/clients/" + managed_client_id, headers=admin_headers)
+        assert status == 200 and json.loads(body)["redirect_uris"] == changed_client["redirect_uris"]
+    with app(oauth | {"oauth_clients": [changed_client | {"enabled": False}]}) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+        status, body = request(9001, "/admin/clients/" + managed_client_id, headers=admin_headers)
+        assert status == 200 and json.loads(body)["status"] == "suspended"
+    with app(oauth | {"oauth_clients": [changed_client]}) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+        status, body = request(9001, "/admin/clients/" + managed_client_id, headers=admin_headers)
+        assert status == 200 and json.loads(body)["status"] == "active"
+    removal = changed_client | {"enabled": False, "remove": True, "redirect_uris": []}
+    with app(oauth | {"oauth_clients": [removal]}) as child:
+        assert eventually(lambda: request(RELAY, "/mcp", method="POST"), child)[0] == 401
+        status, _ = request(9001, "/admin/clients/" + managed_client_id, headers=admin_headers)
+        assert status == 404
+    print("PASS managed public OAuth client create, update, suspend, reactivate and non-forced removal",
           flush=True)
     old_subject = users[0]["id"]
     rotated = account | {"password": secrets.token_hex(18)}

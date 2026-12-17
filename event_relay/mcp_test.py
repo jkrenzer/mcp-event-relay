@@ -10,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
+from .callback_policy import CallbackPolicy
 from .core import MAX_BODY, NAME, Rejected, SessionFinished, load_object
 from .oauth import Principal
 from .sources import redact
@@ -17,6 +18,7 @@ from .sources import redact
 VERSION = "2025-03-26"
 EVENT = "session.finished"
 SOURCE_EVENT = "relay.source.v1"
+MAX_DELIVERED_PER_SUBSCRIPTION = 128
 ID_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 64,
              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"}
 
@@ -27,7 +29,8 @@ def schema(**fields):
 
 
 class EventEndpoint:
-    def __init__(self, path, token=None, *, oauth=None, approved_url=None, callback_transport=None):
+    def __init__(self, path, token=None, *, oauth=None, approved_url=None, approved_urls=(),
+                 callback_transport=None):
         if oauth is None and (type(token) is not bytes or len(token) < 32 or not token.isascii()):
             raise ValueError("invalid test bearer credential")
         if oauth is not None and token is not None:
@@ -35,6 +38,9 @@ class EventEndpoint:
         self.token = token
         self.oauth = oauth
         self.approved_url = approved_url
+        self._callback_policy = (CallbackPolicy(approved_url, approved_urls=approved_urls,
+                                                resolve=None, send=None)
+                                 if approved_url is not None or approved_urls else None)
         self._callback_transport = callback_transport
         self.db = sqlite3.connect(path)
         self.db.executescript("""
@@ -62,6 +68,12 @@ class EventEndpoint:
         return [{"id": sid, "source": source, "expires": expiry, "name": kind, "context": context}
                 for sid, source, expiry, kind, context in rows
                 if principal.allows(kind, source)]
+
+    def remove_unapproved_callbacks(self):
+        rows = self.db.execute("SELECT id,owner,url FROM subscriptions").fetchall()
+        for sid, owner, url in rows:
+            if self._callback_policy is None or not self._callback_policy.is_allowed(url):
+                self._delete(owner, sid)
 
     def delete_subscription(self, principal, sid):
         row = self.db.execute("SELECT source,kind FROM subscriptions WHERE id=? AND owner=?",
@@ -98,7 +110,8 @@ class EventEndpoint:
 
     def post(self, url, key, sid, message_id, payload):
         # URL approval alone never enables I/O.
-        if url != self.approved_url or self._callback_transport is None:
+        if (self._callback_policy is None or not self._callback_policy.is_allowed(url)
+                or self._callback_transport is None):
             raise OSError("callback transport disabled")
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         if len(body) > MAX_BODY:
@@ -112,12 +125,20 @@ class EventEndpoint:
             "X-MCP-Subscription-Id": sid,
         })
 
-    def dispatch(self, method, params, principal=None):
-        if principal is None and self.oauth is not None:
+    def dispatch(self, method, params, principal=None, *, authenticated=False):
+        if not authenticated or (self.oauth is not None and principal is None):
             raise Rejected(-32001)
         if method == "initialize":
-            return {"protocolVersion": VERSION, "capabilities": {"events": {}},
+            return {"protocolVersion": VERSION, "capabilities": {"events": {}, "tools": {}},
                     "serverInfo": {"name": "relay-synthetic", "version": "0.1.0"}}
+        if method == "tools/list":
+            return {"tools": [{"name": "relay_status", "description": "Read-only Event Relay status.",
+                               "inputSchema": schema()}]}
+        if method == "tools/call":
+            if (params.keys() - {"name", "arguments"} or params.get("name") != "relay_status"
+                    or type(params.get("arguments", {})) is not dict or params.get("arguments", {})):
+                raise Rejected(-32602)
+            return {"content": [{"type": "text", "text": "Event Relay is ready."}], "isError": False}
         if method == "events/list":
             events = [{"name": EVENT, "description": "Synthetic session completion",
                     "delivery": ["webhook"], "inputSchema": schema(source=ID_SCHEMA),
@@ -156,17 +177,23 @@ class EventEndpoint:
         event_name = params["name"]
         if principal is not None and not principal.allows(event_name, source):
             raise Rejected(-32001)
-        if url != self.approved_url:
-            raise Rejected(-32015)
-        parsed = urlsplit(url)
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+        except ValueError:
+            raise Rejected(-32015, reason="callback_url_invalid") from None
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-                or parsed.fragment):
-            raise Rejected(-32015)
+                or parsed.password is not None or parsed.fragment or port not in (None, 443)):
+            raise Rejected(-32015, reason="callback_url_invalid")
         owner = principal.owner if principal is not None else "synthetic"
         sid = "sub_" + hashlib.sha256(json.dumps([owner, url, event_name, source]).encode()).hexdigest()
         if not subscribe:
             self._delete(owner, sid)
             return {}
+        if self._callback_policy is None or not self._callback_policy.is_allowed(url):
+            raise Rejected(-32015, reason="callback_not_allowlisted")
+        if self._callback_transport is None:
+            raise Rejected(-32015, reason="callback_transport_disabled")
         ttl = params.get("ttlMs")
         if ttl is not None and (type(ttl) is not int or ttl < 1000):
             raise Rejected(-32602)
@@ -198,8 +225,10 @@ class EventEndpoint:
                 if (not 200 <= status < 300 or type(echo) is not str or not echo.isascii()
                         or not hmac.compare_digest(echo, challenge)):
                     raise OSError("challenge mismatch")
+            except TimeoutError:
+                raise Rejected(-32015, reason="timeout") from None
             except (OSError, Rejected):
-                raise Rejected(-32015) from None
+                raise Rejected(-32015, reason="challenge_failed") from None
         expires = int(time.time()) + min(300, ttl // 1000 if ttl is not None else 300)
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO subscriptions "
@@ -237,9 +266,6 @@ class EventEndpoint:
             if self.db.execute("SELECT 1 FROM delivered WHERE subscription=? AND event=?",
                                (sid, event_id)).fetchone():
                 continue
-            if self.db.execute("SELECT count(*) FROM delivered WHERE subscription=?",
-                               (sid,)).fetchone()[0] >= 128:
-                raise OSError("test delivery ledger full")
             data = payload if context is None else payload | {
                 "subscription_context": {"author": owner, "text": context},
             }
@@ -250,6 +276,14 @@ class EventEndpoint:
             if not 200 <= status < 300:
                 raise OSError("callback rejected")
             with self.db:
+                count = self.db.execute("SELECT count(*) FROM delivered WHERE subscription=?",
+                                        (sid,)).fetchone()[0]
+                if count >= MAX_DELIVERED_PER_SUBSCRIPTION:
+                    self.db.execute(
+                        "DELETE FROM delivered WHERE rowid IN "
+                        "(SELECT rowid FROM delivered WHERE subscription=? ORDER BY rowid LIMIT ?)",
+                        (sid, count - MAX_DELIVERED_PER_SUBSCRIPTION + 1),
+                    )
                 self.db.execute("INSERT INTO delivered VALUES (?,?)", (sid, event_id))
 
 
@@ -318,10 +352,13 @@ def handler_for(endpoint):
                     return self.respond(202)
                 if request_id is None:
                     raise Rejected(-32600)
-                result = endpoint.dispatch(method, params, principal)
+                result = endpoint.dispatch(method, params, principal, authenticated=True)
                 reply = {"result": result}
             except Rejected as exc:
                 code = exc.status if exc.status < 0 else -32700
-                reply = {"error": {"code": code, "message": "Request rejected"}}
+                error = {"code": code, "message": "Request rejected"}
+                if exc.reason is not None:
+                    error["data"] = {"reason": exc.reason}
+                reply = {"error": error}
             return self.respond(200, {"jsonrpc": "2.0", "id": request_id, **reply})
     return Handler

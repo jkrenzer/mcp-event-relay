@@ -20,8 +20,9 @@ def valid_owner(value):
 
 
 class Rejected(ValueError):
-    def __init__(self, status: int):
+    def __init__(self, status: int, *, reason=None):
         self.status = status
+        self.reason = reason
         super().__init__(str(status))
 
 

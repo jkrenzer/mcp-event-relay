@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.1.10"
+version: "0.1.11"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -41,11 +41,14 @@ options:
   bearer_grants: []
   oauth_grants: []
   oauth_users: []
+  oauth_clients: []
   inputs:
     - name: homeassistant
       kind: homeassistant-event
       enabled: false
       websocket_url: ws://homeassistant:8123/api/websocket
+      callback_url: ""
+      callback_urls: []
       allowed_events: []
 schema:
   log_level: list(debug|info|notice|warning|error)
@@ -90,6 +93,11 @@ schema:
       password_file: str?
       sources: [str]
       events: ['list(relay.source.v1|session.finished)']
+  oauth_clients:
+    - name: str
+      enabled: bool
+      remove: bool
+      redirect_uris: ['str?']
   inputs:
     - name: str
       kind: list(homeassistant-event)
@@ -97,6 +105,7 @@ schema:
       owner: str?
       websocket_url: str?
       callback_url: str?
+      callback_urls: ['str?']
       allowed_events: [str]
       token: password?
       token_file: str?

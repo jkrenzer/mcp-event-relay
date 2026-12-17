@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import gmtime, monotonic, sleep
 from urllib.parse import quote_plus, urlencode
 
+from authplane_clients import ClientSyncError, sync_clients, validate_entries as validate_oauth_clients
 from authplane_users import UserSyncError, sync_users
 from edge import start_edge
 from event_relay.callback_policy import CallbackPolicy
@@ -184,7 +185,7 @@ def credential_bytes(entry, inline, reference, maximum):
 
 
 def structured_settings(config):
-    for group in ("credentials", "bearer_grants", "oauth_grants", "oauth_users", "inputs"):
+    for group in ("credentials", "bearer_grants", "oauth_grants", "oauth_users", "oauth_clients", "inputs"):
         if len(config[group]) > 16 or any(type(entry) is not dict for entry in config[group]):
             raise ValueError("invalid or oversized structured app settings")
     names = set()
@@ -232,6 +233,12 @@ def structured_settings(config):
         checked_grant(entry, location)
         names.add(name)
         emails.add(email)
+    try:
+        validate_oauth_clients(config["oauth_clients"])
+    except ClientSyncError as exc:
+        raise AppConfigError(str(exc)) from None
+    if config["oauth_clients"] and (config["auth_mode"] != "oauth" or not config["authplane"]):
+        raise AppConfigError("OAuth clients: select OAuth and Run private AuthPlane before managing clients.")
     inputs = config["inputs"]
     if inputs:
         if len(inputs) != 1 or any(config[key] for key in (
@@ -240,7 +247,7 @@ def structured_settings(config):
             raise ValueError("configure one structured HA input or use the legacy HA settings")
         entry = inputs[0]
         if (entry.keys() - {"name", "kind", "enabled", "owner", "websocket_url", "callback_url",
-                            "allowed_events", "token", "token_file"}
+                            "callback_urls", "allowed_events", "token", "token_file"}
                 or entry.get("kind") != "homeassistant-event"
                 or type(entry.get("name")) is not str or not NAME.fullmatch(entry["name"])
                 or type(entry.get("enabled")) is not bool
@@ -248,6 +255,9 @@ def structured_settings(config):
                 or entry.get("owner") and not valid_owner(entry["owner"])
                 or entry.get("owner") == "synthetic"
                 or any(type(entry.get(key, "")) is not str for key in ("websocket_url", "callback_url"))
+                or type(entry.get("callback_urls", [])) is not list
+                or len(entry.get("callback_urls", [])) + bool(entry.get("callback_url", "")) > 16
+                or any(type(value) is not str for value in entry.get("callback_urls", []))
                 or entry.get("owner") and config["owner"] not in ("", entry["owner"])):
             raise AppConfigError("Event input modules: check Source name, Source type and Source owner.")
         try:
@@ -264,16 +274,19 @@ def structured_settings(config):
                     "or enter a secure wss:// URL ending in /api/websocket."
                 ) from None
         callback = entry.get("callback_url", "")
-        if callback:
+        callback_urls = entry.get("callback_urls", [])
+        if callback or callback_urls:
             try:
-                CallbackPolicy(callback, resolve=None, send=None)
+                CallbackPolicy(callback or None, approved_urls=callback_urls, resolve=None, send=None)
             except ValueError:
-                raise AppConfigError("Approved delivery URL: enter the exact HTTPS callback URL.") from None
+                raise AppConfigError(
+                    "Allowed callback URLs: use up to 16 HTTPS URLs or path prefixes ending in /*, on port 443."
+                ) from None
         if entry["enabled"] and allowed.subscriptions():
             if not entry.get("owner"):
                 raise AppConfigError("Source owner: choose the account allowed to receive this source.")
-            if not callback:
-                raise AppConfigError("Approved delivery URL: enter the approved HTTPS callback before enabling.")
+            if not callback and not callback_urls:
+                raise AppConfigError("Allowed callback URLs: add at least one approved HTTPS destination before enabling HA listening.")
         if entry.get("token") or entry.get("token_file") or entry["enabled"] and allowed.subscriptions():
             selected_credential(entry, "token", "token_file", "Home Assistant access token")
         config.update(owner=entry.get("owner") or config["owner"], ha_events_enabled=entry["enabled"],
@@ -308,7 +321,8 @@ def options():
              "edge_oauth": False, "edge_mcp": False, "resource": "", "issuer": "",
              "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": [],
              "ha_websocket_url": "", "ha_callback_url": "", "bearer_sources": [], "bearer_events": [],
-             "credentials": [], "bearer_grants": [], "oauth_grants": [], "oauth_users": [], "inputs": []}
+             "credentials": [], "bearer_grants": [], "oauth_grants": [], "oauth_users": [],
+             "oauth_clients": [], "inputs": []}
     modes.update(dict.fromkeys(CREDENTIALS.values(), ""))
     if type(data) is not dict or data.keys() - modes.keys():
         raise AppConfigError("options contain an unknown setting or are not a mapping.")
@@ -357,8 +371,6 @@ def options():
     if mode == "scoped_bearer" and (config["bearer_sources"] or config["bearer_events"] or config["relay_bearer"]):
         if not (config["owner"] and config["bearer_sources"] and config["bearer_events"]):
             raise ValueError("scoped bearer settings require owner, sources and events")
-    if not config["inputs"] and config["ha_websocket_url"] and not config["ha_callback_url"]:
-        raise ValueError("an explicit HA WebSocket URL requires an approved callback")
     return config
 
 
@@ -520,25 +532,35 @@ def parse_authplane_client_create(output, error_output):
     return identifiers[0].decode("ascii"), secrets_found[0].decode("ascii")
 
 
-def authplane_admin_json(env, path):
+def authplane_admin_request(env, method, path, body=None):
     connection = HTTPConnection("127.0.0.1", 9001, timeout=2)
     try:
-        connection.request("GET", path, headers={
-            "Authorization": "Bearer " + env["AUTHPLANE_ADMIN_API_KEY"],
-        })
+        expected = {"GET": 200, "POST": 201, "PATCH": 200, "DELETE": 204}.get(method)
+        if expected is None:
+            raise AppConfigError("AuthPlane setup: unsupported private Admin API operation.")
+        headers = {"Authorization": "Bearer " + env["AUTHPLANE_ADMIN_API_KEY"]}
+        payload = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(body, separators=(",", ":"))
+        connection.request(method, path, body=payload, headers=headers)
         with connection.getresponse() as response:
-            if response.status != 200:
+            if response.status != expected:
                 raise AppConfigError("AuthPlane setup: the private Admin API rejected its local request.")
             body = response.read(LIMIT + 1)
             if len(body) > LIMIT:
                 raise AppConfigError("AuthPlane setup: the private Admin API returned an oversized response.")
-        return json.loads(body, object_pairs_hook=unique_object)
+        return json.loads(body, object_pairs_hook=unique_object) if body else None
     except AppConfigError:
         raise
     except (HTTPException, OSError, ValueError, Rejected):
         raise AppConfigError("AuthPlane setup: the private Admin API did not return valid local data.") from None
     finally:
         connection.close()
+
+
+def authplane_admin_json(env, path):
+    return authplane_admin_request(env, "GET", path)
 
 
 def authplane_resources(config, provider_config, env):
@@ -700,6 +722,32 @@ def terminate(child):
             child.wait(timeout=4)
 
 
+def prepare_relay_storage(uid=None, gid=None):
+    """Create the owner-only persistent MCP/source state directory."""
+    directory = DATA / "relay-state"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise AppConfigError("Relay storage: /data/relay-state must be a regular private directory.")
+    if uid is not None and gid is not None:
+        # Reclaim existing app state before chmod; the runtime container drops
+        # CAP_FOWNER and must never need broader permissions to secure it.
+        os.chown(directory, os.geteuid(), os.getegid())
+    os.chmod(directory, 0o700)
+    database = directory / "relay.sqlite"
+    if database.is_symlink() or database.exists() and not database.is_file():
+        raise AppConfigError("Relay storage: relay.sqlite must be a regular file.")
+    if not database.exists():
+        descriptor = os.open(database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(descriptor)
+    if database.stat().st_mode & 0o077:
+        raise AppConfigError("Relay storage: relay.sqlite permissions must be owner-only.")
+    if uid is not None and gid is not None:
+        os.chown(database, uid, gid)
+        # Keep the directory writable by root until the database is ready.
+        os.chown(directory, uid, gid)
+    return database
+
+
 class TunnelOnlyOAuth(OAuthResource):
     def challenge(self, status):
         challenge = f'Bearer resource_metadata="{LOCAL_ORIGIN}{self.metadata_path}", scope="relay:events"'
@@ -719,6 +767,7 @@ def startup_options():
         raise
     except (OSError, ValueError, Rejected):
         raise SystemExit("Configuration: Supervisor options.json is invalid or unreadable. Check the App YAML.") from None
+    os.umask(0o077)
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         import pwd
 
@@ -738,6 +787,7 @@ def startup_options():
                     if generated.is_symlink() or not generated.is_dir() or generated.stat().st_mode & 0o077:
                         raise AppConfigError("The authplane-generated configuration folder must be a private directory.")
                     os.chown(generated, account.pw_uid, account.pw_gid)
+            prepare_relay_storage(account.pw_uid, account.pw_gid)
             os.setgroups([])
             os.setgid(account.pw_gid)
             os.setuid(account.pw_uid)
@@ -745,6 +795,8 @@ def startup_options():
             raise
         except (KeyError, OSError, ValueError):
             raise SystemExit("Cannot switch to the unprivileged Relay runtime user") from None
+    else:
+        prepare_relay_storage()
     return config
 
 
@@ -761,6 +813,9 @@ def run():
     ha_active = config["ha_events_enabled"] and bool(allowed.subscriptions())
     input_config = config["inputs"][0] if config["inputs"] else None
     source_name = input_config["name"] if input_config else "ha"
+    approved_callback = (input_config.get("callback_url") if input_config else
+                         config.get("ha_callback_url")) or None
+    approved_callbacks = input_config.get("callback_urls", []) if input_config else []
     oauth = None
     bearer = None
     def stop(_signal, _frame):
@@ -845,6 +900,18 @@ def run():
                     f"AuthPlane user sync failed ({type(exc).__name__}). Check the private admin key, managed-user state, "
                     "and whether a configured sign-in email already exists."
                 ) from None
+            if config["oauth_clients"]:
+                if custom_provider_config:
+                    raise AppConfigError("OAuth clients: YAML provisioning requires the bundled AuthPlane configuration.")
+                try:
+                    managed_client_ids = sync_clients(
+                        generated_directory() / "managed-oauth-clients.json", config["oauth_clients"],
+                        lambda method, path, body=None: authplane_admin_request(env, method, path, body),
+                    )
+                except ClientSyncError as exc:
+                    raise AppConfigError(str(exc)) from None
+                for name, client_id in managed_client_ids.items():
+                    LOG.debug("Managed OAuth client ready: name=%s client_id=%s", name, client_id)
         if mode == "oauth":
             parsed = reviewed_url(config["resource"])
             oauth_type = TunnelOnlyOAuth if config["tunnel"] and not config["edge_mcp"] else OAuthResource
@@ -885,18 +952,18 @@ def run():
         if ha_active and not oauth.allows(config["owner"], "relay.source.v1", source_name):
             raise AppConfigError("Event input modules: the selected owner needs a grant for this source and relay.source.v1.")
 
-        feed = bind_source = approved_callback = accept = None
+        feed = bind_source = accept = None
         if ha_active:
             settings = {"websocket": config["ha_websocket_url"], "callback": config["ha_callback_url"]}
             if not settings["callback"] and not input_config:
                 settings = json.loads(read_bounded(operator_file("ha-source.json"), LIMIT), object_pairs_hook=unique_object)
             if type(settings) is not dict or set(settings) != {"websocket", "callback"}:
                 raise ValueError("expected approved HA WebSocket and callback URLs")
-            approved_callback = settings["callback"]
+            approved_callback = settings["callback"] or None
             owner = config["owner"]
             token = (credential_bytes(input_config, "token", "token_file", 1024) if input_config else
                      secret(config, "ha-source-token", minimum=1, maximum=1024)).decode("ascii")
-            registry = SourceRegistry()
+            registry = SourceRegistry(DATA / "relay-state" / "relay.sqlite")
             cleanup.callback(registry.close)
             registry.register(owner, source_name, HomeAssistantSource(allowlist=allowed))
             feed = Feed(lambda: open_ha_subscription(settings["websocket"] or SUPERVISOR_HA_WS, token, allowlist=allowed))
@@ -912,8 +979,10 @@ def run():
                         # Keep a malformed or unrepresentable source frame out of delivery.
                         return
 
-        with private_runtime(":memory:", bearer, secrets.token_bytes(32), oauth=oauth, port=RELAY_PORT,
-                             approved_callback=approved_callback, bind_source=bind_source) as (server, _):
+        with private_runtime(DATA / "relay-state" / "relay.sqlite", bearer, secrets.token_bytes(32),
+                             oauth=oauth, port=RELAY_PORT,
+                             approved_callback=approved_callback, approved_callbacks=approved_callbacks,
+                             bind_source=bind_source) as (server, _):
             if config["edge_oauth"] or config["edge_mcp"]:
                 start_edge(cleanup, config)
             if config["tunnel"]:
@@ -937,7 +1006,8 @@ def run():
             while all(child.poll() is None for child in children):
                 server.handle_request()
                 if feed is not None:
-                    feed.step(monotonic(), accept)
+                    if feed.step(monotonic(), accept):
+                        LOG.warning("Home Assistant source or event delivery failed; retrying with bounded backoff.")
             status = next(child.returncode for child in children if child.returncode is not None)
             raise AppConfigError(f"An optional App process exited (status {status}). Check its configuration.")
 

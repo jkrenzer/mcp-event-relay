@@ -199,15 +199,23 @@ class OptionalTransportTests(unittest.TestCase):
                 mqtt_fixture(silent, {})
         self.assertEqual(silent.actions[-1], ("disconnect",))
         client = FakePaho()
+        subscription = mqtt_fixture(client, {})
+        feed = Feed(lambda: subscription)
+        client.message(number=12)
 
         def fail(_raw):
             raise OSError("fixture sink unavailable")
 
-        # Queue inbound after the factory has consumed its connect and SUBACK.
-        subscription = mqtt_fixture(client, {})
-        feed = Feed(lambda: subscription)
-        client.message(number=12)
         with self.assertRaises(OSError):
             feed.step(0, fail)
         self.assertNotIn(("ack", 12, 1), client.actions)
-        self.assertEqual(client.actions[-1], ("disconnect",))
+        self.assertEqual(client.actions[-2:], [("unsubscribe", ["fixture/state"]), ("disconnect",)])
+
+        client = FakePaho()
+        subscription = mqtt_fixture(client, {})
+        subscription.acknowledge = lambda: (_ for _ in ()).throw(OSError("ack failed"))
+        feed = Feed(lambda: subscription)
+        client.message(number=13)
+        with self.assertRaises(OSError):
+            feed.step(0, lambda _raw: None)
+        self.assertEqual(client.actions[-2:], [("unsubscribe", ["fixture/state"]), ("disconnect",)])

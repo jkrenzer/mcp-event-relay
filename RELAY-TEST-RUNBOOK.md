@@ -894,3 +894,63 @@ if ($LASTEXITCODE -ne 0) { throw 'Synthetic ARM64 App smoke failed' }
 Observed exit code 0. It passed default-deny startup and closed listeners; AuthPlane metadata/JWKS and key handling; OAuth grants; invalid/mismatched PEM rejection; CLI client creation and exact resource binding; AuthPlane client settings; secret-file mode; active synthetic introspection; and persistence across restart; managed user/password lifecycle; scoped inline and file Bearer grants; and invalid OAuth rejection. All container traffic was disabled, no host ports were published, root filesystem was read-only, and `/tmp`, `/data` and `/config` were temporary. The container used `--rm`; a follow-up `docker ps -a` filtered to this exact image returned no containers. Smoke-script SHA-256: `8cad16db73cfa9976e748418c8207a27790fa5192e3b8b46c8d8039a2725266c`.
 
 Offline verification also passed on Python 3.13.14: `check.py` 49/49, `py_compile` for `ha-addon/run.py` and `ha-addon/smoke.py`, the offline App package validator, and `git diff --check`. The independent read-only review confirmed the earlier startup/bootstrap corrections. This proves the pinned ARM64 container build and local synthetic AuthPlane startup path, not a native Supervisor build/install, Giebelrain operation, public issuer metadata, browser OAuth, ChatGPT discovery, tunnel operation, HA event subscription or Radius wake. Keep the HA event input, tunnel and direct MCP off until authenticated discovery is verified. The release diff remains local on `relay-app-test`; final independent release review and local commit are pending. No push or live HA change was made.
+
+### 0.1.11 integrated HA event and callback candidate
+
+The 0.1.11 candidate includes the HA WebSocket event source, one-or-more approved callback URL patterns, authenticated MCP discovery and event operations, and YAML-managed public AuthPlane clients. HA listening and all external-facing switches remain off by default. In `inputs[].callback_urls`, use up to 16 total entries together with the deprecated exact `callback_url`: each entry is one exact HTTPS URL or a path prefix ending in `/*`. Wildcards are limited to canonical path prefixes on an exact host; host wildcards, encoded or ambiguous path segments, non-HTTPS URLs, non-443 ports and redirects are rejected. A wildcard requires a nonempty child path. The exact legacy `callback_url` remains available to authenticated MCP subscriptions even when HA event listening is disabled. `ha-addon/DOCS.md` has multiple-entry examples and upgrade guidance.
+
+The App now packages `authplane_clients.py` in the normal Supervisor build, the full-image variants and the ARM64 export path. The reconciler creates and tracks public authorization-code clients by stable YAML name; it fixes S256/`relay:events`, checks ownership and exact redirects, supports update, suspend/reactivate and explicit non-forced removal, and preserves omitted or unmanaged clients. Pending creation recovery uses a private random marker and compares the recorded redirect list before it can record ownership. No client secret is generated for a public client. The private AuthPlane CLI/introspection identity remains distinct.
+
+The source deduplication ledger and each subscription's delivery receipts now retain bounded rolling windows of 128 identifiers. Source and callback delivery continue beyond those limits; a replay older than its retained window can be delivered again, so consumers should deduplicate by stable `eventId`. When a callback send fails, the HA feed keeps only one frame and retries it before reading more. An MQTT sink or acknowledgement failure closes the transport without acknowledging, allowing QoS redelivery instead of retrying an already-dequeued frame.
+
+Local verification on 2026-12-17:
+
+- `.venv/Scripts/python.exe check.py`: **67 tests passed** on Python 3.13.14. The regression tests cover a second SQLite writer during dedup-window eviction, MQTT delivery/ack failure closure, and continuing callback delivery after 128 receipts.
+- `ha-addon/validate-package.py`: passed Supervisor-shaped defaults/options, translations and staged artifact/source checks.
+- `python -m compileall -q event_relay ha-addon/run.py ha-addon/authplane_clients.py ha-addon/smoke.py`: passed.
+- The ARM64 App image was rebuilt from `ha-addon/` as `event-relay-ha-local:0.1.11-arm64-smoke` after the regression fixes. BuildKit reported manifest-list digest `sha256:c799421c979ac5811232857eb7e20670ce38d12171288c2d2dee04a290ded815` and config digest `sha256:3c5a59142101f443f7eb205b600fb8d77feae3904c6ca507035341672d919739`; the local image inspection reported ID `sha256:c799421c979ac5811232857eb7e20670ce38d12171288c2d2dee04a290ded815`, platform `linux/arm64`, size 361,966,423 bytes. The base and verified dependency layers were cached; no image pull was requested.
+- `ha-addon/smoke.py` passed with exit 0 in a disposable ARM64 container using `--network none`, no host ports, a read-only root filesystem and temporary `/tmp`, `/data` and `/config`. It confirmed fail-closed defaults; AuthPlane metadata/JWKS and key handling; active synthetic introspection; exact resource binding; AuthPlane user lifecycle; managed public client create, redirect update, suspend/reactivate and non-forced removal; scoped Bearer startup; and invalid OAuth rejection. All generated credentials and state were synthetic and disappeared with the temporary container. Smoke script SHA-256: `c1b51a927b34ef4c537129775308178ee2aee9e2a0e013527a1c7de0d3efd84d`.
+- `ha-addon/smoke-supervisor-options.py` passed in the same no-network ARM64 image. It verified a root-only `/data/options.json`, unprivileged Relay UID/GID, and default MCP denial. `/data` remained traversable for private runtime-owned subfolders. Script SHA-256: `ab3683f6bfa9c5d72b812dd42d450da0f30a54dd252aeef0415ea607332f5097`.
+- `ha-addon/smoke-ha-event.py` passed in the same no-network ARM64 image. It runs the packaged `run.py` entry point with synthetic HA WebSocket and callback transport injection, authenticates MCP, subscribes through a wildcard callback URL and the legacy exact URL, checks the signed challenge and event payload, redaction and correlation, removes both subscriptions, then verifies post-unsubscribe silence. The fixture makes no external connection; it does not exercise public DNS or a real TLS callback. Script SHA-256: `4ec330ea9d1d0ec6de488f7ed01c28d4318306f453150cb1266cd18a5de6c845`.
+- A filtered post-run container check found no leftover container.
+
+The packaged smoke results above were rerun against the rebuilt image after the bounded deduplication and MQTT acknowledgement fixes. The Home Assistant source and callback remain disabled by default; the fixture injected only synthetic peers. No Supervisor installation, live Home Assistant event, public issuer, ChatGPT OAuth/discovery, real tunnel, callback or Radius wake was exercised.
+
+Reproduce the final image and smoke from the repository root:
+
+```powershell
+docker --context desktop-linux buildx build --pull=false --platform linux/arm64 --load `
+  --tag event-relay-ha-local:0.1.11-arm64-smoke --file ha-addon/Dockerfile ha-addon
+$smoke = (Resolve-Path ha-addon/smoke.py).Path
+docker --context desktop-linux run --rm --pull=never --platform linux/arm64 --network none --read-only `
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID `
+  --cap-add KILL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges `
+  --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /config:rw,nosuid,nodev,size=16m,mode=1777 `
+  --mount "type=bind,source=$smoke,target=/smoke.py,readonly" `
+  --entrypoint /usr/bin/timeout event-relay-ha-local:0.1.11-arm64-smoke 180s python /smoke.py
+if ($LASTEXITCODE -ne 0) { throw 'Synthetic ARM64 App smoke failed' }
+$supervisorSmoke = (Resolve-Path ha-addon/smoke-supervisor-options.py).Path
+docker --context desktop-linux run --rm --pull=never --platform linux/arm64 --network none --read-only `
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID `
+  --cap-add KILL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges `
+  --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /config:rw,nosuid,nodev,size=16m,mode=1777 `
+  --mount "type=bind,source=$supervisorSmoke,target=/smoke-supervisor-options.py,readonly" `
+  --entrypoint python event-relay-ha-local:0.1.11-arm64-smoke /smoke-supervisor-options.py
+if ($LASTEXITCODE -ne 0) { throw 'Supervisor-options smoke failed' }
+$haSmoke = (Resolve-Path ha-addon/smoke-ha-event.py).Path
+docker --context desktop-linux run --rm --pull=never --platform linux/arm64 --network none --read-only `
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID `
+  --cap-add KILL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges `
+  --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /config:rw,nosuid,nodev,size=16m,mode=1777 `
+  --mount "type=bind,source=$haSmoke,target=/smoke-ha-event.py,readonly" `
+  --entrypoint python event-relay-ha-local:0.1.11-arm64-smoke /smoke-ha-event.py
+if ($LASTEXITCODE -ne 0) { throw 'Packaged HA event smoke failed' }
+```
+
+This verifies the packaged ARM64 container and synthetic components. It does not verify a native Supervisor installation, live HA WebSocket, public issuer, ChatGPT login/discovery, a real tunnel, callback delivery or Radius wake. Leave HA listening off until authenticated discovery is confirmed. This candidate is prepared for one coherent commit to `relay-app-test`; `main` remains unchanged.

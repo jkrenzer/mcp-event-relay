@@ -1,7 +1,9 @@
 import base64
+from contextlib import closing
 import hmac
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -48,6 +50,78 @@ class SourceTests(unittest.TestCase):
                 self.assertEqual(len(seen), 1)
             finally:
                 registry.close()
+
+    def test_ha_feed_retries_one_failed_delivery_without_losing_source_connection(self):
+        class FakeSubscription:
+            def __init__(self):
+                self.frames = iter([b"one", b"two"])
+                self.closed = False
+
+            def read(self):
+                return next(self.frames, None)
+
+            def close(self):
+                self.closed = True
+
+        subscription = FakeSubscription()
+        connects = []
+        feed = Feed(lambda: connects.append(True) or subscription)
+        attempts = []
+
+        def accept(raw):
+            attempts.append(raw)
+            if len(attempts) == 1:
+                raise OSError("temporary callback failure")
+
+        self.assertTrue(feed.step(0, accept))
+        self.assertEqual(connects, [True])
+        self.assertFalse(feed.step(0.9, accept))
+        self.assertFalse(feed.step(1.0, accept))
+        self.assertEqual(attempts, [b"one", b"one"])
+        self.assertFalse(feed.step(1.1, accept))
+        self.assertEqual(attempts[-1], b"two")
+        self.assertEqual(connects, [True])
+        feed.close()
+        self.assertTrue(subscription.closed)
+
+    def test_source_dedup_window_stays_bounded_without_stalling_new_events(self):
+        registry = SourceRegistry()
+        self.addCleanup(registry.close)
+        registry.register("owner", "mqtt", MQTTSource({"fixture/state"}))
+        delivered = []
+        for index in range(140):
+            raw = wire({"topic": "fixture/state", "id": f"message-{index}",
+                        "timestamp": NOW, "payload": {"state": str(index)}})
+            self.assertEqual(registry.ingest("owner", "mqtt", raw, delivered.append), 202)
+        self.assertEqual(len(delivered), 140)
+        self.assertEqual(registry._db.execute("SELECT count(*) FROM source_seen").fetchone()[0], 128)
+
+    def test_source_seen_eviction_does_not_lock_receipt_writer(self):
+        with TemporaryDirectory() as work:
+            path = Path(work) / "relay.sqlite"
+            registry = SourceRegistry(path)
+            try:
+                registry.register("owner", "mqtt", MQTTSource({"fixture/state"}))
+                for index in range(128):
+                    raw = wire({"topic": "fixture/state", "id": f"message-{index}",
+                                "timestamp": NOW, "payload": {"state": str(index)}})
+                    registry.ingest("owner", "mqtt", raw, lambda _event: None)
+                with closing(sqlite3.connect(path)) as writer:
+                    writer.execute("CREATE TABLE receipts (event TEXT PRIMARY KEY)")
+                    writer.commit()
+
+                def deliver(event):
+                    with closing(sqlite3.connect(path, timeout=0.1)) as writer:
+                        writer.execute("INSERT INTO receipts VALUES (?)", (event["id"],))
+                        writer.commit()
+
+                raw = wire({"topic": "fixture/state", "id": "message-128",
+                            "timestamp": NOW, "payload": {"state": "128"}})
+                self.assertEqual(registry.ingest("owner", "mqtt", raw, deliver), 202)
+                self.assertEqual(registry._db.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
+            finally:
+                registry.close()
+
     def test_signed_webhook_dedup_and_redaction(self):
         key = b"k" * 32
         adapter = WebhookSource(key, {"work.finished"}, clock=lambda: 100)

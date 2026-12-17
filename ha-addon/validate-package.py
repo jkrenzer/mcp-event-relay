@@ -13,13 +13,35 @@ import run
 ROOT = Path(__file__).resolve().parent
 
 
+class UniqueKeyLoader(yaml.SafeLoader):
+    pass
+
+
+def unique_mapping(loader, node, deep=False):
+    loader.flatten_mapping(node)
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"duplicate YAML key: {key}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping)
+
+
+def load_yaml(path):
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+
+
 def sha(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
 
 
 def validate_manifest():
-    data = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    data = load_yaml(ROOT / "config.yaml")
     for field in ("name", "description", "slug", "version"):
         assert isinstance(data[field], str) and data[field], field
     assert re.fullmatch(r"[a-z0-9_]+", data["slug"])
@@ -31,6 +53,12 @@ def validate_manifest():
     assert data["map"] == [{"type": "app_config", "read_only": False}]
     assert not set(data) & {"privileged", "full_access", "host_pid", "docker_api",
                             "hassio_api", "homeassistant_api", "devices"}
+    for dockerfile in ("Dockerfile", "Dockerfile.full", "Dockerfile.arm64-full"):
+        text = (ROOT / dockerfile).read_text(encoding="utf-8")
+        assert "authplane_clients.py" in text, dockerfile
+    for ignore in (".dockerignore", "Dockerfile.full.dockerignore"):
+        assert "!authplane_clients.py" in (ROOT / ignore).read_text(encoding="utf-8"), ignore
+    assert '"authplane_clients.py"' in (ROOT / "export-arm64.py").read_text(encoding="utf-8")
     options, schema = data["options"], data["schema"]
     assert options.keys() == schema.keys()
     for key, rule in schema.items():
@@ -44,6 +72,7 @@ def validate_manifest():
             if key == "inputs":
                 assert value == [{"name": "homeassistant", "kind": "homeassistant-event",
                                   "enabled": False, "websocket_url": run.SUPERVISOR_HA_WS,
+                                  "callback_url": "", "callback_urls": [],
                                   "allowed_events": []}]
             else:
                 assert value == [], key
@@ -55,14 +84,19 @@ def validate_manifest():
             assert value == "disabled", key
         else:
             raise AssertionError(f"unreviewed option rule {key}")
-    repo = yaml.safe_load((ROOT.parent / "repository.yaml").read_text(encoding="utf-8"))
+    repo = load_yaml(ROOT.parent / "repository.yaml")
     assert repo["name"] == "Event Relay Test Apps"
-    labels = yaml.safe_load((ROOT / "translations/en.yaml").read_text(encoding="utf-8"))
+    labels = load_yaml(ROOT / "translations/en.yaml")
     assert labels["configuration"].keys() == options.keys()
     assert labels["network"].keys() == data["ports"].keys()
     assert all(isinstance(description, str) and description for description in labels["network"].values())
     assert all(item["name"] and item["description"]
                for item in labels["configuration"].values())
+    input_fields = labels["configuration"]["inputs"]["fields"]
+    assert input_fields["callback_urls"]["name"]
+    assert "path prefixes" in input_fields["callback_urls"]["description"]
+    assert "hostname wildcards are not allowed" in input_fields["callback_urls"]["description"].lower()
+    assert "deprecated" in input_fields["callback_url"]["name"].lower()
     for key, rule in schema.items():
         if isinstance(rule, list) and isinstance(rule[0], dict):
             fields = labels["configuration"][key]["fields"]
@@ -94,12 +128,16 @@ def validate_manifest():
                  "sources": ["fixture-ha"], "events": ["relay.source.v1"]}
         source = {"name": "fixture-ha", "kind": "homeassistant-event", "enabled": True,
                   "owner": "fixture-user", "token": "synthetic",
-                  "callback_url": "https://receiver.example.invalid/events",
+                  "callback_url": "https://legacy.example.invalid/relay/callback",
+                  "callback_urls": ["https://receiver.example.invalid/events/*",
+                                    "https://backup.example.invalid/callback"],
                   "allowed_events": ["relay_test"]}
         structured = options | {"auth_mode": "scoped_bearer", "bearer_grants": [grant], "inputs": [source]}
         run.DATA.joinpath("options.json").write_text(json.dumps(structured), encoding="utf-8")
         parsed = run.options()
-        assert parsed["owner"] == "fixture-user" and parsed["ha_allowed_events"] == ["relay_test"]
+        assert (parsed["owner"] == "fixture-user" and parsed["ha_allowed_events"] == ["relay_test"]
+                and parsed["ha_callback_url"] == source["callback_url"]
+                and parsed["inputs"][0]["callback_urls"] == source["callback_urls"])
         assert run.credential_bytes(grant, "token", "token_file", 256) == b"f" * 32
         assert run.credential_bytes(source, "token", "token_file", 1024) == b"synthetic"
         for changes in (
@@ -146,9 +184,10 @@ def validate_manifest():
             (options | {"auth_mode": "oauth", "authplane": True}, "Canonical MCP resource URL"),
             (structured | {"inputs": [source | {"websocket_url": "ws://untrusted.internal/api/websocket"}]},
              "Home Assistant connection"),
-            (structured | {"inputs": [source | {"callback_url": "http://untrusted.internal/events"}]},
-             "Approved delivery URL"),
-            (structured | {"inputs": [source | {"callback_url": ""}]}, "Approved delivery URL"),
+            (structured | {"inputs": [source | {"callback_urls": ["https://*.example.invalid/*"]}]},
+             "Allowed callback URLs"),
+            (structured | {"inputs": [source | {"callback_url": "", "callback_urls": []}]},
+             "Allowed callback URLs"),
         ]
         for data, expected in cases:
             run.DATA.joinpath("options.json").write_text(json.dumps(data), encoding="utf-8")

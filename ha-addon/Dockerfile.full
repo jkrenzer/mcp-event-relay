@@ -13,7 +13,7 @@ RUN set -eu; mkdir -p /opt/authplane /opt/jose; \
     tar -xzf /tmp/authplane.tar.gz -C /opt/authplane authserver LICENSE; \
     rm /tmp/authplane.tar.gz; \
     python -m pip --isolated --disable-pip-version-check --no-cache-dir install --no-index --only-binary=:all: --require-hashes --find-links /fixture-wheels --target /opt/jose -r /fixture-wheels/requirements.lock --find-links /ha-wheels -r /ha-wheels/ha-app-websockets.lock
-COPY run.py edge.py authplane_users.py /relay/
+COPY run.py edge.py authplane_users.py authplane_clients.py /relay/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/jose
 USER root
 ENTRYPOINT ["python", "/relay/run.py"]

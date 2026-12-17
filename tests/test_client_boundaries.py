@@ -130,6 +130,48 @@ class ClientBoundaryTests(unittest.TestCase):
         self.assertIsNone(subscription.read())
         subscription.close()
 
+    def test_ha_unsubscribe_waits_for_every_ack_even_with_interleaved_frames(self):
+        names = ["relay_one", "relay_two", "relay_three", "relay_four"]
+        greeting = [{"type": "auth_required"}, {"type": "auth_ok"}]
+        subscribe_acks = [{"type": "result", "id": index, "success": True}
+                          for index in range(1, len(names) + 1)]
+        unsubscribe_acks = [
+            {"type": "event", "id": 1, "event": {"event_type": "relay_four"}},
+            {"type": "result", "id": 7, "success": True},
+            {"type": "result", "id": 5, "success": True},
+            {"type": "result", "id": 8, "success": True},
+            {"type": "result", "id": 6, "success": True},
+        ]
+        socket = FakeWebSocket(greeting + subscribe_acks + unsubscribe_acks)
+        subscription = HAEventSubscription(socket, "fixture-token", allowlist=HAEventAllowlist(names))
+        subscription.close()
+        unsubscribes = [item for item in socket.sent if item["type"] == "unsubscribe_events"]
+        self.assertEqual([(item["id"], item["subscription"]) for item in unsubscribes],
+                         [(5, 1), (6, 2), (7, 3), (8, 4)])
+        self.assertTrue(socket.closed)
+
+    def test_ha_unsubscribe_rejected_ack_still_closes_socket(self):
+        socket = FakeWebSocket([{"type": "auth_required"}, {"type": "auth_ok"},
+                                {"type": "result", "id": 1, "success": True},
+                                {"type": "result", "id": 2, "success": False}])
+        subscription = HAEventSubscription(socket, "fixture-token")
+        subscription.close()
+        self.assertTrue(socket.closed)
+
+    def test_ha_auth_failure_reconnects_without_stopping_the_runtime(self):
+        denied = FakeWebSocket([{"type": "auth_required"}, {"type": "auth_invalid"}])
+        available = FakeWebSocket([{"type": "auth_required"}, {"type": "auth_ok"},
+                                   {"type": "result", "id": 1, "success": True}, TimeoutError()])
+        sockets = deque([denied, available])
+        feed = Feed(lambda: HAEventSubscription(sockets.popleft(), "fixture-token"))
+        self.assertTrue(feed.step(0, lambda _raw: None))
+        self.assertTrue(denied.closed)
+        self.assertFalse(feed.step(0.9, lambda _raw: None))
+        self.assertFalse(feed.step(1.0, lambda _raw: None))
+        self.assertFalse(sockets)
+        feed.close()
+        self.assertTrue(available.closed)
+
     def test_ha_allowed_custom_event_decodes_and_deduplicates(self):
         registry = SourceRegistry()
         self.addCleanup(registry.close)
@@ -167,7 +209,7 @@ class ClientBoundaryTests(unittest.TestCase):
             params = {"name": "relay.source.v1", "arguments": {"source": "ha"}}
             endpoint.dispatch("events/subscribe", params | {"delivery": delivery | {
                 "secret": "whsec_" + base64.b64encode(b"k" * 32).decode(),
-            }}, owner)
+            }}, owner, authenticated=True)
             event = {"event_type": "relay_test", "time_fired": "2026-12-13T21:15:00Z",
                      "context": {"id": "test"}, "data": {"marker": "synthetic"}}
             frame = {"type": "event", "id": 1, "event": event}
@@ -180,7 +222,7 @@ class ClientBoundaryTests(unittest.TestCase):
             produce(frame)
             produce(frame | {"id": 2})
             self.assertEqual(len(receipts), 1)
-            endpoint.dispatch("events/unsubscribe", params | {"delivery": delivery}, owner)
+            endpoint.dispatch("events/unsubscribe", params | {"delivery": delivery}, owner, authenticated=True)
             produce(frame | {"event": event | {"data": {"marker": "after-unsubscribe"}}})
             self.assertEqual(len(receipts), 1)
 

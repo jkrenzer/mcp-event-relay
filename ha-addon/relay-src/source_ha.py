@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Protocol
 
 from .core import Rejected, load_object
@@ -50,21 +51,22 @@ class HAEventSubscription:
             self._closed = True
             socket.close()
             return
+        deadline = monotonic() + 5
         try:
             if (type(token) is not str or not 1 <= len(token) <= 1024
                     or not token.isascii() or any(ord(char) < 33 for char in token)):
                 raise Rejected(401)
-            if self._receive()[0].get("type") != "auth_required":
+            if self._receive(deadline=deadline)[0].get("type") != "auth_required":
                 raise Rejected(401)
             self._send({"type": "auth", "access_token": token})
-            if self._receive()[0].get("type") != "auth_ok":
+            if self._receive(deadline=deadline)[0].get("type") != "auth_ok":
                 raise Rejected(401)
             for session_id, event_type in self._subscriptions.items():
                 request = {"id": session_id, "type": "subscribe_events"}
                 if event_type is not None:
                     request["event_type"] = event_type
                 self._send(request)
-                self._expect_result(session_id)
+                self._expect_result(session_id, deadline)
         except (OSError, EOFError, Rejected):
             self._closed = True
             socket.close()
@@ -73,8 +75,12 @@ class HAEventSubscription:
     def _send(self, payload):
         self._socket.send(json.dumps(payload, separators=(",", ":")))
 
-    def _receive(self):
-        frame = self._socket.recv(timeout=1)
+    def _receive(self, *, timeout=1, deadline=None):
+        if deadline is not None:
+            timeout = min(timeout, max(0, deadline - monotonic()))
+            if timeout <= 0:
+                raise TimeoutError("Home Assistant handshake deadline exceeded")
+        frame = self._socket.recv(timeout=timeout)
         if type(frame) is not str or len(frame) > 2048:
             raise Rejected(413)
         try:
@@ -83,9 +89,9 @@ class HAEventSubscription:
             raise Rejected(400) from None
         return load_object(raw), raw
 
-    def _expect_result(self, message_id):
+    def _expect_result(self, message_id, deadline):
         for _ in range(17):
-            response, raw = self._receive()
+            response, raw = self._receive(deadline=deadline)
             if response.get("type") == "event":
                 if self._matches_frame(response) and len(self._pending) < 16:
                     self._pending.append(raw)
@@ -122,12 +128,23 @@ class HAEventSubscription:
             return
         self._closed = True
         try:
-            for message_id, subscription in enumerate(self._subscriptions, start=len(self._subscriptions) + 1):
+            requests = {len(self._subscriptions) + offset: subscription
+                        for offset, subscription in enumerate(self._subscriptions, start=1)}
+            waiting = set(requests)
+            for message_id, subscription in requests.items():
                 self._send({"id": message_id, "type": "unsubscribe_events", "subscription": subscription})
-            for _ in range(3):
-                result, _ = self._receive()
-                if result.get("type") == "result" and type(result.get("id")) is int and result["id"] == message_id:
-                    return
+            deadline = monotonic() + 2
+            while waiting and monotonic() < deadline:
+                try:
+                    result, _ = self._receive(timeout=min(0.25, deadline - monotonic()))
+                except TimeoutError:
+                    break
+                message_id = result.get("id")
+                if (result.get("type") == "result" and type(message_id) is int
+                        and message_id in waiting):
+                    if result.get("success") is not True:
+                        break
+                    waiting.remove(message_id)
         except (OSError, EOFError, Rejected):
             pass
         finally:

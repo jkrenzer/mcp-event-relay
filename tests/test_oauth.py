@@ -118,6 +118,12 @@ class OAuthTests(unittest.TestCase):
                 tokens["bad"] = claims | changes
                 self.assertEqual(request(endpoint, "initialize", token="bad")[0], expected)
             self.assertEqual(request(endpoint, "initialize", token="one")[0], 200)
+            listed = request(endpoint, "tools/list", token="one")[2]["result"]["tools"]
+            self.assertEqual([tool["name"] for tool in listed], ["relay_status"])
+            self.assertEqual(request(endpoint, "tools/call", {"name": "relay_status"},
+                                     token="one")[2]["result"]["content"][0]["text"],
+                             "Event Relay is ready.")
+            self.assertEqual(request(endpoint, "tools/list", token="bad")[0], 403)
             delivery = {"mode": "webhook", "url": callback}
             params = {"name": "session.finished", "arguments": {"source": "fixture"},
                       "delivery": delivery | {"secret": "whsec_" + base64.b64encode(shared_key).decode()}}

@@ -126,6 +126,22 @@ configuration:
       events:
         name: "Allowed Relay event types"
         description: "Select relay.source.v1 for source events or session.finished for session completion."
+  oauth_clients:
+    name: OAuth client registrations
+    description: Create and manage public AuthPlane clients for ChatGPT. PKCE and the relay:events scope are fixed; DCR stays off.
+    fields:
+      name:
+        name: "Stable client name"
+        description: "Use a unique name such as chatgpt-web. Keep it unchanged to retain the same client ID."
+      enabled:
+        name: "Allow OAuth sign-in"
+        description: "Enable to register or update this client. Switch off to suspend it and stop new access tokens from being issued."
+      remove:
+        name: "Remove client"
+        description: "Use only when disabled and redirect URIs are empty. Removes this Relay-managed client without forcing deletion of active tokens."
+      redirect_uris:
+        name: "Exact redirect URLs"
+        description: "Add the exact HTTPS redirect URL shown by ChatGPT. No wildcards or fragments. A redirect change updates this managed client."
   inputs:
     name: Event input modules
     description: Configure one Home Assistant input. Leave the WebSocket URL blank for Supervisor DNS. Set the approved callback, event allowlist and token or token file before enabling.
@@ -146,11 +162,14 @@ configuration:
         name: "Home Assistant connection"
         description: "Keep ws://homeassistant:8123/api/websocket for the Supervisor network. A different address must start with wss:// and end with /api/websocket."
       callback_url:
-        name: "Approved delivery URL"
-        description: "Use the exact HTTPS destination ChatGPT sends during an event subscription. This differs from the OAuth sign-in redirect."
+        name: "Legacy exact callback URL (deprecated)"
+        description: "Compatibility for existing setups. Prefer Allowed callback URLs below. This accepts one exact HTTPS URL only."
       allowed_events:
         name: "Home Assistant event names"
-        description: "Enter up to 16 exact names, such as relay_test, or nonempty prefixes followed by *. Empty listens to nothing."
+        description: "Enter up to 16 exact names, such as relay_test, or nonempty prefixes followed by *. Empty listens to nothing. A prefix uses one upstream catch-all subscription."
+      callback_urls:
+        name: "Allowed callback URLs"
+        description: "Allow up to 16 HTTPS URLs in total, including the legacy field: exact URLs or path prefixes ending in /* (for example https://events.example.com/mcp/*). Hostname wildcards are not allowed. ChatGPT supplies the actual callback URL for each authenticated subscription."
       token:
         name: "Home Assistant access token"
         description: "Use a token from your Home Assistant profile or use a token file. This is separate from the Relay bearer token."

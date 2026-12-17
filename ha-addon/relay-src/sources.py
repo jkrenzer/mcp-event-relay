@@ -12,6 +12,7 @@ from .core import NAME, Rejected, valid_owner
 
 SECRET_PARTS = {"authorization", "password", "passwd", "secret", "token", "cookie",
                 "credential", "credentials", "apikey", "privatekey"}
+MAX_SOURCE_SEEN = 128
 
 
 def valid_id(value):
@@ -123,10 +124,15 @@ class SourceRegistry:
             if previous[0] != fingerprint:
                 raise Rejected(409)
             return 200
-        if self._db.execute("SELECT count(*) FROM source_seen").fetchone()[0] >= 128:
-            raise Rejected(503)
         deliver(result)
         with self._db:
+            count = self._db.execute("SELECT count(*) FROM source_seen").fetchone()[0]
+            if count >= MAX_SOURCE_SEEN:
+                self._db.execute(
+                    "DELETE FROM source_seen WHERE rowid IN "
+                    "(SELECT rowid FROM source_seen ORDER BY rowid LIMIT ?)",
+                    (count - MAX_SOURCE_SEEN + 1,),
+                )
             self._db.execute("INSERT INTO source_seen VALUES (?,?)", (event_id, fingerprint))
         return 202
 
@@ -148,10 +154,22 @@ class Feed:
         self._connection = None
         self._failures = 0
         self._due = 0
+        self._pending = None
 
     def step(self, now, accept):
         if now < self._due:
-            return
+            return False
+        if self._pending is not None:
+            try:
+                accept(self._pending)
+            except OSError:
+                self._failures = min(self._failures + 1, 6)
+                self._due = now + min(30, 2 ** (self._failures - 1))
+                return True
+            self._pending = None
+            self._failures = 0
+            self._due = 0
+            return False
         try:
             if self._connection is None:
                 self._connection = self._connect()
@@ -160,10 +178,12 @@ class Feed:
             self.close()
             self._failures = min(self._failures + 1, 6)
             self._due = now + min(30, 2 ** (self._failures - 1))
-            return
+            return False
         except Rejected:
             self.close()
-            raise
+            self._failures = min(self._failures + 1, 6)
+            self._due = now + min(30, 2 ** (self._failures - 1))
+            return True
         self._failures = 0
         if raw is not None:
             try:
@@ -171,9 +191,24 @@ class Feed:
                 acknowledge = getattr(self._connection, "acknowledge", None)
                 if acknowledge is not None:
                     acknowledge()
+            except OSError:
+                acknowledge = getattr(self._connection, "acknowledge", None)
+                if acknowledge is not None:
+                    # Acknowledged transports cannot safely replay through
+                    # this feed after local delivery or ack failure. Closing
+                    # lets the source redeliver according to its protocol.
+                    self.close()
+                    raise
+                # HA has no event acknowledgement/replay. Retain one bounded
+                # frame and retry its delivery before reading another event.
+                self._pending = raw
+                self._failures = 1
+                self._due = now + 1
+                return True
             except Exception:
                 self.close()
                 raise
+        return False
 
     def close(self):
         connection, self._connection = self._connection, None

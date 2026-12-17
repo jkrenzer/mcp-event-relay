@@ -159,6 +159,35 @@ class AuthPlaneBootstrapTests(unittest.TestCase):
                 self.provider_config, self.environment, False,
             )
 
+    def test_structured_ha_callback_allowlist_accepts_bounded_path_patterns(self):
+        options = {
+            "inputs": [{"name": "homeassistant", "kind": "homeassistant-event", "enabled": False,
+                        "websocket_url": "ws://homeassistant:8123/api/websocket",
+                        "callback_urls": ["https://events.example.invalid/mcp/*",
+                                          "https://backup.example.invalid/relay"],
+                        "allowed_events": []}],
+        }
+        (self.data_dir / "options.json").write_text(json.dumps(options), encoding="utf-8")
+        parsed = relay_run.options()
+        self.assertEqual(parsed["inputs"][0]["callback_urls"], options["inputs"][0]["callback_urls"])
+
+    def test_existing_single_callback_option_remains_accepted(self):
+        legacy = {"name": "homeassistant", "kind": "homeassistant-event", "enabled": False,
+                  "websocket_url": "ws://homeassistant:8123/api/websocket",
+                  "callback_url": "https://events.example.invalid/mcp?key=synthetic",
+                  "allowed_events": []}
+        (self.data_dir / "options.json").write_text(json.dumps({"inputs": [legacy]}), encoding="utf-8")
+        parsed = relay_run.options()
+        self.assertEqual(parsed["inputs"][0]["callback_url"], legacy["callback_url"])
+        self.assertNotIn("callback_urls", parsed["inputs"][0])
+
+    def test_structured_ha_callback_allowlist_rejects_unbounded_patterns(self):
+        options = {"inputs": [{"name": "homeassistant", "kind": "homeassistant-event", "enabled": False,
+                               "callback_urls": ["https://*.example.invalid/*"], "allowed_events": []}]}
+        (self.data_dir / "options.json").write_text(json.dumps(options), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "Allowed callback URLs"):
+            relay_run.options()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -115,17 +115,21 @@ def send_https(host, address, target, body, headers, *, deadline, max_response):
 
 
 @contextmanager
-def private_runtime(path, bearer, producer_token, *, oauth=None, approved_callback=None, port=0, bind_source=None):
+def private_runtime(path, bearer, producer_token, *, oauth=None, approved_callback=None, port=0,
+                   bind_source=None, approved_callbacks=(), callback_resolver=None, callback_sender=None):
     """Own state and serve one request at a time on the caller's thread.
 
     Call server.handle_request() and relay.tick() on that same thread.
     No callback capability exists unless an approved URL is supplied.
     """
     callback = None
-    if approved_callback is not None:
-        callback = CallbackPolicy(approved_callback, resolve=BoundedResolver(), send=send_https)
+    if approved_callback is not None or approved_callbacks:
+        callback = CallbackPolicy(approved_callback, approved_urls=approved_callbacks,
+                                  resolve=callback_resolver or BoundedResolver(),
+                                  send=callback_sender or send_https)
     endpoint = EventEndpoint(path, bearer, oauth=oauth, approved_url=approved_callback,
-                             callback_transport=callback)
+                             approved_urls=approved_callbacks, callback_transport=callback)
+    endpoint.remove_unapproved_callbacks()
     try:
         if bind_source is not None:
             bind_source(endpoint)

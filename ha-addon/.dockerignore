@@ -7,4 +7,5 @@
 !dependencies/*.lock
 !dependencies/install-authplane.py
 !authplane_users.py
+!authplane_clients.py
 !dependencies/install-tunnel.py

@@ -43,7 +43,7 @@ class DeliveryRestartTests(unittest.TestCase):
                 params = {"name": "session.finished", "arguments": {"source": "fixture"},
                           "delivery": {"mode": "webhook", "url": url,
                                        "secret": "whsec_" + base64.b64encode(b"f" * 32).decode()}}
-                ids = {first.dispatch("events/subscribe", params, Principal(owner, frozenset({"fixture"})))["id"]
+                ids = {first.dispatch("events/subscribe", params, Principal(owner, frozenset({"fixture"})), authenticated=True)["id"]
                        for owner in ("one", "two")}
                 self.assertEqual(len(ids), 2)
                 self.assertEqual(try_delivery(first), "pending")

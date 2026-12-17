@@ -80,7 +80,7 @@ def exercise(test, request):
             return status
 
         test.assertEqual(rpc("events/list", auth=None)[0], 401)
-        test.assertEqual(rpc("initialize")[1]["result"]["capabilities"], {"events": {}})
+        test.assertEqual(rpc("initialize")[1]["result"]["capabilities"], {"events": {}, "tools": {}})
         test.assertIn("relay.source.v1", [e["name"] for e in rpc("events/list")[1]["result"]["events"]])
         target = {"mode": "webhook", "url": callback}
         params = {"name": "relay.source.v1", "arguments": {"source": "signed-fixture"}}
@@ -149,7 +149,7 @@ class SessionWebhookEndToEnd(unittest.TestCase):
             owner = endpoint.oauth.authenticate(["Bearer synthetic-fixture"])
             endpoint.dispatch("events/subscribe", {"name": "relay.source.v1", "arguments": {"source": "coding"},
                               "delivery": {"mode": "webhook", "url": callback,
-                                           "secret": "whsec_" + base64.b64encode(callback_key).decode()}}, owner)
+                                           "secret": "whsec_" + base64.b64encode(callback_key).decode()}}, owner, authenticated=True)
             handler = fixture_webhook_handler(endpoint, registry, owner, "coding")
 
             def send(message, data=payload, *, key=source_key):

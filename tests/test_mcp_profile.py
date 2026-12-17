@@ -12,9 +12,37 @@ from event_relay.mcp_test import EventEndpoint, handler_for
 
 
 class MCPProfileTests(unittest.TestCase):
+    def test_delivery_ledger_stays_bounded_without_stalling_live_subscription(self):
+        url, secret = "https://subscriber.example.invalid/events", b"b" * 32
+        delivered = []
+
+        def callback(_url, raw, _headers):
+            delivered.append(json.loads(raw)["eventId"])
+            return 204, b""
+
+        endpoint = EventEndpoint(":memory:", b"a" * 32, approved_url=url,
+                                 callback_transport=callback)
+        self.addCleanup(endpoint.db.close)
+        with endpoint.db:
+            endpoint.db.execute(
+                "INSERT INTO subscriptions (id,source,url,secret,expires,owner,kind) "
+                "VALUES (?,?,?,?,?,?,?)",
+                ("subscription", "match", url, secret, 4_000_000_000, "synthetic", "session.finished"),
+            )
+        for index in range(130):
+            event_id = f"event-{index}"
+            endpoint._deliver("session.finished", "match", event_id,
+                              "2026-12-13T21:00:00Z", {"session_id": event_id})
+        self.assertEqual(len(delivered), 130)
+        self.assertEqual(endpoint.db.execute(
+            "SELECT count(*) FROM delivered WHERE subscription='subscription'").fetchone()[0], 128)
+        endpoint._deliver("session.finished", "match", "event-129",
+                          "2026-12-13T21:00:00Z", {"session_id": "event-129"})
+        self.assertEqual(len(delivered), 130)
+
     def test_local_subscription_lifecycle(self):
         bearer, secret = b"a" * 32, b"b" * 32
-        url = "https://subscriber.example.invalid/fixture"
+        url = "https://subscriber.example.invalid/mcp-events/callback-1"
         received = []
 
         def mock(destination, raw, headers):
@@ -48,7 +76,9 @@ class MCPProfileTests(unittest.TestCase):
 
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / "subscriptions.sqlite"
-            endpoint = EventEndpoint(path, bearer, approved_url=url, callback_transport=mock)
+            endpoint = EventEndpoint(path, bearer,
+                                     approved_urls=["https://subscriber.example.invalid/mcp-events/*"],
+                                     callback_transport=mock)
             delivery = {"mode": "webhook", "url": url}
             params = {"name": "session.finished", "arguments": {"source": "match"},
                       "delivery": delivery | {"secret": "whsec_" + base64.b64encode(secret).decode()}}
@@ -58,7 +88,13 @@ class MCPProfileTests(unittest.TestCase):
                 for path_suffix in ("", "/mcp"):
                     self.assertEqual(rpc(endpoint, None, get_path=
                                          "/.well-known/oauth-protected-resource" + path_suffix), 404)
-                self.assertEqual(rpc(endpoint, "initialize")["result"]["capabilities"], {"events": {}})
+                self.assertEqual(rpc(endpoint, "initialize")["result"]["capabilities"],
+                                 {"events": {}, "tools": {}})
+                self.assertEqual(rpc(endpoint, "tools/list")["result"]["tools"][0]["name"],
+                                 "relay_status")
+                self.assertEqual(rpc(endpoint, "tools/call", {"name": "relay_status"})
+                                 ["result"]["content"][0]["text"], "Event Relay is ready.")
+                self.assertEqual(rpc(endpoint, "tools/list", auth=b"bad"), 401)
                 self.assertEqual(rpc(endpoint, "events/list")["result"]["events"][0]["name"],
                                  "session.finished")
                 blocked = params | {"delivery": params["delivery"] | {"url": "https://127.0.0.1/"}}
@@ -68,14 +104,17 @@ class MCPProfileTests(unittest.TestCase):
             finally:
                 endpoint.db.close()
 
-            disabled = EventEndpoint(path, bearer, approved_url=url)
+            disabled = EventEndpoint(path, bearer,
+                                     approved_urls=["https://subscriber.example.invalid/mcp-events/*"])
             try:
                 other = params | {"arguments": {"source": "disabled"}}
                 self.assertEqual(rpc(disabled, "events/subscribe", other)["error"]["code"], -32015)
             finally:
                 disabled.db.close()
 
-            endpoint = EventEndpoint(path, bearer, approved_url=url, callback_transport=mock)
+            endpoint = EventEndpoint(path, bearer,
+                                     approved_urls=["https://subscriber.example.invalid/mcp-events/*"],
+                                     callback_transport=mock)
             producer_token = b"p" * 32
             metadata = {"source": "match", "session_id": "session-1",
                         "timestamp": "2026-12-13T14:54:00Z"}

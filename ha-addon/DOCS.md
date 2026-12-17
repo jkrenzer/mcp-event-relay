@@ -20,9 +20,11 @@ See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for exact runtime
 
 ## HA event source preview
 
-Configure the HA source under **Event input modules**. The App supports one Home Assistant input. Set its name, owner, and up to 16 exact event names or a nonempty prefix ending in `*`. An empty list opens no connection. Keep **enabled** false until OAuth discovery and the callback are approved. Prefer exact names to limit upstream traffic.
+Configure the HA source under **Event input modules**. The App supports one Home Assistant input. Set its name, owner, and up to 16 exact event names or a nonempty prefix ending in `*`. An empty list opens no connection. Keep **enabled** false until OAuth discovery and the callback allowlist are ready. Prefer exact names to limit upstream traffic.
 
-The default disabled input comes with the local WebSocket address filled in. On existing inputs, leave `websocket_url` blank or use `ws://homeassistant:8123/api/websocket` over the private Supervisor network. This default uses plaintext only on that internal network. An override must use verified `wss://`. [Supervisor internal DNS](https://contributors.home-assistant.io/apps/guides/communication/#the-internal-network) Use the source entry's `token` or `token_file` and set the exact approved HTTPS `callback_url` before enabling. The old top-level HA source fields are superseded. Before upgrading a configured legacy source, copy its settings into one `inputs` entry (use name `ha` to retain existing scope).
+The default disabled input comes with the local WebSocket address filled in. On existing inputs, leave `websocket_url` blank or use `ws://homeassistant:8123/api/websocket` over the private Supervisor network. This default uses plaintext only on that internal network. An override must use verified `wss://`. [Supervisor internal DNS](https://contributors.home-assistant.io/apps/guides/communication/#the-internal-network) Use the source entry's `token` or `token_file`. ChatGPT supplies a unique HTTPS callback URL and signing secret on each authenticated subscription. Add up to 16 entries total across `callback_urls` and the deprecated `callback_url`: each new entry may be one exact URL or an HTTPS path prefix ending in `/*`, such as `https://events.example.invalid/mcp/*`. Exact entries match the whole URL, including its query. A path-prefix entry matches canonical path segments below that prefix and may accept a per-subscription query string. Hostnames must match exactly on port 443; hostname wildcards and ambiguous paths are rejected. The App checks DNS at connection time, connects only to a validated public address, verifies TLS, and never follows redirects. Older `callback_url` values remain accepted as one exact match for upgrade compatibility; new configurations should use `callback_urls`. The old top-level HA source fields are superseded. Before upgrading a configured legacy source, copy its settings into one `inputs` entry (use name `ha` to retain existing scope).
+
+Event replay protection uses bounded rolling windows: source IDs and each subscription's delivery receipts retain the newest 128 entries. A duplicate in the retained window is suppressed; a replay older than that window can be delivered again, so callback consumers should deduplicate by the stable `eventId`. When local callback delivery fails, the HA feed retries its one bounded pending frame before reading another event. For MQTT, a failed local delivery or broker acknowledgement closes the subscription so the broker can redeliver according to MQTT QoS; Relay never publishes to the broker.
 
 ## Where to put files
 
@@ -36,7 +38,7 @@ The app configuration offers masked fields for the Relay bearer, HA access token
 
 When AuthPlane is enabled and no value or legacy file is supplied, the app generates its admin key and session secret once at startup. They are in /config/authplane-generated/authplane-admin-key and /config/authplane-generated/authplane-session-secret with mode 0600. A new AuthPlane instance also stores its SQLite database and signing key directory in /data/authplane-private. Existing /data/authplane.sqlite and /data/authplane-signing.pem retain their legacy location. The introspection identity is still required for OAuth. An optional /config/authplane.yaml supplies a custom AuthPlane configuration. The HA token and OpenAI scoped key come from their issuing services.
 
-Home Assistant includes both the private /data directory and the mapped App configuration folder in App backups. Restore that app's data when migrating. For a manual migration, stop the app and copy its private directory, any legacy AuthPlane state and the runtime credential files. Preserve file ownership and mode, and transfer through an authorized private path. Credentials set in the UI are restored with the app data or must be entered again if migrating without its options. [Home Assistant app data and backups](https://contributors.home-assistant.io/apps/reference/environment/)
+Home Assistant includes both the private `/data` directory and the mapped App configuration folder in App backups. The persistent `/data/relay-state/relay.sqlite` stores owner-scoped subscriptions, callback URLs and their signing secrets; backups containing it are confidential. Restore that app's data when migrating. For a manual migration, stop the app and copy its private directory, any legacy AuthPlane state and the runtime credential files. Preserve file ownership and mode, and transfer through an authorized private path. Credentials set in the UI are restored with the app data or must be entered again if migrating without its options. [Home Assistant app data and backups](https://contributors.home-assistant.io/apps/reference/environment/)
 
 ## If a setting is rejected
 
@@ -74,7 +76,9 @@ inputs:
     enabled: false
     owner: test-operator
     websocket_url: wss://ha.example.invalid/api/websocket
-    callback_url: https://callback.example.invalid/events
+    callback_urls:
+      - https://events.example.invalid/mcp/*
+      - https://backup.example.invalid/relay-callback
     allowed_events: [relay_test]
     token_file: ha-source-token
     # Inline alternative (replace token_file): token: "replace-with-the-ha-access-token"
@@ -100,13 +104,21 @@ oauth_users:
     # Inline alternative (replace password_file): password: "replace-with-a-private-password"
     sources: [ha-test]
     events: [relay.source.v1]
+oauth_clients:
+  - name: chatgpt-web
+    enabled: false
+    remove: false
+    redirect_uris:
+      - https://chatgpt.example.invalid/connector/oauth/replace-with-the-exact-URI
 inputs:
   - name: ha-test
     kind: homeassistant-event
     enabled: false
     owner: test-operator
     websocket_url: wss://ha.example.invalid/api/websocket
-    callback_url: https://callback.example.invalid/events
+    callback_urls:
+      - https://events.example.invalid/mcp/*
+      - https://backup.example.invalid/relay-callback
     allowed_events: [relay_test]
     token_file: ha-source-token
     # Inline alternative (replace token_file): token: "replace-with-the-ha-access-token"
@@ -123,12 +135,14 @@ For one Relay resource, the App configures AuthPlane from the issuer and MCP res
 
 The App provisions enabled `oauth_users` as ordinary AuthPlane accounts at startup and maps each stable YAML name to the issuer subject. Use this name for the HA input owner. Use a private password file where practical, and restart after changing its contents. An unchanged password keeps the same subject. AuthPlane v0.2.4 cannot update a password in place, so rotation disables the old account, revokes its tokens, and issues a new subject for the same YAML name. Sign in again after rotating. Disable or remove a YAML entry to disable its managed account and revoke its tokens. Accounts created independently remain under `oauth_grants` and must use their exact issuer subject. Back up the App's AuthPlane database and `managed-users.json` together. Relay checks the exact issuer and the full signed singleton audience against these settings and also requires active introspection. [AuthPlane admin tools](https://docs.authplane.ai/reference/metrics-and-cli/) · [Runtime client binding](https://docs.authplane.ai/guides/runtime-client-binding/)
 
-Use the exact OAuth redirect URI shown for the ChatGPT connection when registering its OAuth client. The authorization-code flow uses S256 PKCE. The browser user signs in at the issuer. ChatGPT must be able to discover the protected resource and reach the issuer's required HTTPS endpoints for the selected connection. Keep AuthPlane administration and introspection private. [OpenAI OAuth setup](https://developers.openai.com/plugins/build/auth) · [Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+For the bundled AuthPlane, configure normal ChatGPT OAuth clients in `oauth_clients` from the App Configuration tab or standalone YAML. This currently manages public authorization-code clients only: PKCE S256, `relay:events` scope and `token_endpoint_auth_method: none` are fixed; DCR remains disabled. Copy the exact redirect URI ChatGPT displays into `redirect_uris`. Enable the entry, restart, and copy its public client ID from `/config/authplane-generated/managed-oauth-clients.json` into ChatGPT's OAuth setup. No client secret is generated or needed for this public client. Editing the redirect list updates the same managed client. Switching `enabled` off suspends it. To permanently remove it, set `enabled: false`, `remove: true`, and `redirect_uris: []`; AuthPlane's normal non-forced delete may refuse while tokens are active. Relay only modifies clients recorded in its private managed-state file. An omitted entry is preserved, and manually registered clients are never adopted or changed. Back up `managed-oauth-clients.json` with the AuthPlane database when migrating.
+
+Use the exact OAuth redirect URI shown for the ChatGPT connection when managing its OAuth client. AuthPlane v0.2.4 requires S256 PKCE and exact redirect matching. The browser user signs in at the issuer. ChatGPT must be able to discover the protected resource and reach the issuer's required HTTPS endpoints for the selected connection. Keep AuthPlane administration and introspection private. [OpenAI OAuth setup](https://developers.openai.com/plugins/build/auth) · [AuthPlane client API](https://github.com/AuthPlane/authserver/blob/v0.2.4/docs/reference/http-api.md) · [AuthPlane PKCE compliance](https://github.com/AuthPlane/authserver/blob/v0.2.4/docs/reference/compliance.md) · [Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 
 ### AuthPlane signing keys
 
 - **Automatic keys.** Leave both issuer PEM files absent. AuthPlane reuses its saved signing key or creates one on first start. Relay reads the public key from AuthPlane's local JWKS. The HTTPS certificate at your reverse proxy is separate.
-- **Bring your own key.** Supply both `issuer-private.pem` and `issuer-public.pem` in the App configuration folder. Use a matching RSA 2048�4096 bit pair with an unencrypted private PEM. On the private PEM use mode 0600 or 0400 and ownership that lets the Relay runtime user read it. Relay imports the key into protected AuthPlane storage and checks that AuthPlane's JWKS publishes the matching public key. An incomplete, invalid or mismatched pair stops startup. Restrict access to the folder holding the import files. Leave both files in place to keep using the imported key after restart. Removing both switches back to AuthPlane's automatic key store, so existing clients may need to sign in again.
+- **Bring your own key.** Supply both `issuer-private.pem` and `issuer-public.pem` in the App configuration folder. Use a matching RSA 2048–4096 bit pair with an unencrypted private PEM. On the private PEM use mode 0600 or 0400 and ownership that lets the Relay runtime user read it. Relay imports the key into protected AuthPlane storage and checks that AuthPlane's JWKS publishes the matching public key. An incomplete, invalid or mismatched pair stops startup. Restrict access to the folder holding the import files. Leave both files in place to keep using the imported key after restart. Removing both switches back to AuthPlane's automatic key store, so existing clients may need to sign in again.
 - **Migrating.** Restore the App backup to retain its private key storage and database. Add a PEM pair only to supply a specific key. An external OAuth provider is outside the App's current OAuth support.
 
 ### Log level
@@ -145,14 +159,14 @@ Leave `authplane_admin_ui: false` for routine YAML provisioning. AuthPlane v0.2.
 | --- | --- | --- |
 | Approved direct MCP endpoint or dedicated test tunnel | Exact HTTPS `resource` including path for OAuth or direct MCP. For tunnel mode configure `tunnel_id` and supply the scoped runtime key. | **Connection** → **Server URL** or **Tunnel**, where available. |
 | Operator-generated `/config/test-operator-bearer` | `bearer_grants[].token_file` or `token` | No verified fixed upstream Bearer field in the standard dialog. Use a separately supported private path or a test MCP client. |
-| AuthPlane issuer and registered OAuth client for ChatGPT | `issuer`, `resource`, and the user's actual `oauth_grants[].subject` | **Authentication** → **OAuth**. Supply the ChatGPT OAuth client's **Client ID** and **Client Secret** if the UI prompts for preregistered confidential client credentials. |
+| AuthPlane issuer and managed public OAuth client for ChatGPT | `issuer`, `resource`, and `oauth_clients[].redirect_uris`; keep user access limited through OAuth grants. | **Authentication** → **OAuth**. Enter the managed client **Client ID** from `managed-oauth-clients.json`. It is a public PKCE client and has no client secret. |
 | AuthPlane browser user login | Grant the issuer subject only. | Sign in on the issuer's page when redirected. |
 | `/config/introspection-client-id`, `/config/introspection-client-secret` | `credentials` entries for `introspection_client_id` and `introspection_client_secret` | App only. |
 | HA-issued `/config/ha-source-token` | `inputs[].token_file` or `token` | App only. |
 | OpenAI-issued `/config/tunnel-runtime-key` | `credentials` entry for `tunnel_runtime_key` | App only. Select the dedicated binding in ChatGPT. |
 | Generated `/config/authplane-generated/authplane-admin-key` and `/config/authplane-generated/authplane-session-secret`, or operator-supplied overrides | Automatic generation when enabled without an override. Optional `credentials` entries `authplane_admin_key` and `authplane_session_secret`. | App only. |
-| ChatGPT subscription callback | `inputs[].callback_url` must match the exact approved HTTPS destination before Relay accepts a subscription. | ChatGPT supplies the URL and signing secret in `events/subscribe`. There is no setup field for the signing secret. |
+| ChatGPT subscription callback | `inputs[].callback_urls` lists exact HTTPS URLs or path prefixes approved for per-subscription callbacks. | ChatGPT supplies the URL and signing secret in `events/subscribe`. There is no setup field for the signing secret. |
 
 File values are single filenames relative to `/config`. Use exactly one of `token` and `token_file`, or one of `value` and `file` for a named credential. Keep files private and treat backups containing inline values as confidential.
 
-The App currently accepts one structured HA input. Enable it only once the HA connection, grant and exact callback are approved. Subscribe to `relay.source.v1` filtered to `ha-test`, then fire one allowed HA event such as `relay_test`. Confirm one receipt in the intended chat, unsubscribe and stop the test. Local tests cover scoped Bearer discovery and isolated OAuth validation. Live ChatGPT discovery, subscription and wake remain separate checks. [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) · [Home Assistant App configuration](https://developers.home-assistant.io/docs/apps/configuration/)
+The App currently accepts one structured HA input. `callback_urls` is also used for authenticated `session.finished` subscriptions when HA listening is disabled; it does not start the HA WebSocket source. Enable HA listening only once the HA connection, grant and callback allowlist are ready. Subscribe to `relay.source.v1` filtered to `ha-test`, then fire one allowed HA event such as `relay_test`. Confirm one receipt in the intended chat, unsubscribe and stop the test. Local tests cover scoped Bearer discovery and isolated OAuth validation. Live ChatGPT discovery, subscription and wake remain separate checks. [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) · [Home Assistant App configuration](https://developers.home-assistant.io/docs/apps/configuration/)
