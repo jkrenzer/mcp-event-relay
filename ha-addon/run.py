@@ -816,6 +816,9 @@ def run():
     approved_callback = (input_config.get("callback_url") if input_config else
                          config.get("ha_callback_url")) or None
     approved_callbacks = input_config.get("callback_urls", []) if input_config else []
+    if approved_callback is None and not approved_callbacks:
+        LOG.debug("No callback allowlist configured; MCP events/subscribe will be denied until "
+                  "an exact callback URL or path-prefix wildcard is approved.")
     oauth = None
     bearer = None
     def stop(_signal, _frame):

@@ -4,6 +4,8 @@ import binascii
 import hashlib
 import hmac
 import json
+import logging
+import re
 import secrets
 import sqlite3
 import time
@@ -19,6 +21,7 @@ VERSION = "2025-03-26"
 EVENT = "session.finished"
 SOURCE_EVENT = "relay.source.v1"
 MAX_DELIVERED_PER_SUBSCRIPTION = 128
+LOG = logging.getLogger("relay")
 ID_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 64,
              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"}
 
@@ -26,6 +29,53 @@ ID_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 64,
 def schema(**fields):
     return {"type": "object", "properties": fields, "required": list(fields),
             "additionalProperties": False}
+
+
+def _safe_log_atom(value, *, limit=96):
+    if type(value) is not str:
+        return "unknown"
+    return "".join(char if char.isascii() and (char.isalnum() or char in "._/- ()") else "?"
+                   for char in value[:limit]) or "unknown"
+
+
+def _callback_allowlist_hint(url):
+    """Return an exact origin and a candidate directory wildcard, never URL secrets."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if parsed.scheme != "https" or not host:
+            return "unknown", "unknown"
+        path = parsed.path.rstrip("/")
+        segments = path.split("/")[1:]
+        if segments and all(re.fullmatch(r"[A-Za-z0-9._~-]+", part) for part in segments):
+            parent = segments[:-1]
+            prefix = "/" + "/".join(parent) + "/" if parent else "/"
+        else:
+            prefix = "/"
+        return f"https://{host}", f"https://{host}{prefix}*"
+    except (TypeError, ValueError):
+        return "unknown", "unknown"
+
+
+def _validate_request_meta(params):
+    """Strip bounded MCP request metadata; callers must not use it as authority."""
+    if "_meta" not in params:
+        return params, None
+    meta = params["_meta"]
+    if (type(meta) is not dict or len(meta) > 16
+            or any(type(key) is not str or not 1 <= len(key) <= 128 for key in meta)):
+        raise Rejected(-32602, reason="invalid_request_metadata")
+    return {key: value for key, value in params.items() if key != "_meta"}, meta
+
+
+def _client_hint(meta):
+    """A self-reported OpenAI user-agent hint for debug logs only."""
+    if type(meta) is not dict:
+        return "unknown"
+    value = meta.get("openai/userAgent")
+    if type(value) is not str or len(value) > 256:
+        return "unknown"
+    return _safe_log_atom(value)
 
 
 class EventEndpoint:
@@ -128,7 +178,17 @@ class EventEndpoint:
     def dispatch(self, method, params, principal=None, *, authenticated=False):
         if not authenticated or (self.oauth is not None and principal is None):
             raise Rejected(-32001)
+        params, meta = _validate_request_meta(params)
+        if method == "tools/call":
+            # The hint is self-reported and diagnostic only. Never log subject,
+            # session, location or other client metadata.
+            LOG.debug("MCP tool call client hint: user_agent=%s", _client_hint(meta))
         if method == "initialize":
+            client = params.get("clientInfo")
+            if type(client) is dict:
+                LOG.debug("MCP initialize client hint: name=%s version=%s",
+                          _safe_log_atom(client.get("name")),
+                          _safe_log_atom(client.get("version")))
             return {"protocolVersion": VERSION, "capabilities": {"events": {}, "tools": {}},
                     "serverInfo": {"name": "relay-synthetic", "version": "0.1.0"}}
         if method == "tools/list":
@@ -137,7 +197,7 @@ class EventEndpoint:
         if method == "tools/call":
             if (params.keys() - {"name", "arguments"} or params.get("name") != "relay_status"
                     or type(params.get("arguments", {})) is not dict or params.get("arguments", {})):
-                raise Rejected(-32602)
+                raise Rejected(-32602, reason="invalid_tool_call_params")
             return {"content": [{"type": "text", "text": "Event Relay is ready."}], "isError": False}
         if method == "events/list":
             events = [{"name": EVENT, "description": "Synthetic session completion",
@@ -191,6 +251,10 @@ class EventEndpoint:
             self._delete(owner, sid)
             return {}
         if self._callback_policy is None or not self._callback_policy.is_allowed(url):
+            origin, candidate = _callback_allowlist_hint(url)
+            LOG.warning("MCP callback rejected: event=%s source=%s reason=callback_not_allowlisted "
+                        "origin=%s candidate_allowlist=%s; add an exact URL or review the path wildcard",
+                        event_name, source, origin, candidate)
             raise Rejected(-32015, reason="callback_not_allowlisted")
         if self._callback_transport is None:
             raise Rejected(-32015, reason="callback_transport_disabled")
@@ -234,6 +298,9 @@ class EventEndpoint:
             self.db.execute("INSERT OR REPLACE INTO subscriptions "
                             "(id,source,url,secret,expires,owner,kind) VALUES (?,?,?,?,?,?,?)",
                             (sid, source, url, key, expires, owner, event_name))
+        auth_kind = "oauth" if principal is not None else "bearer"
+        LOG.debug("MCP event subscription stored: event=%s source=%s auth=%s origin=%s",
+                  event_name, source, auth_kind, _callback_allowlist_hint(url)[0])
         return {"id": sid, "refreshBefore": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)),
                 "cursor": None, "truncated": False}
 
@@ -337,6 +404,7 @@ def handler_for(endpoint):
             if self.headers.get_content_type() != "application/json":
                 return self.respond(415)
             request_id = None
+            method = None
             try:
                 raw = self.rfile.read(size)
                 if len(raw) != size:
@@ -356,6 +424,9 @@ def handler_for(endpoint):
                 reply = {"result": result}
             except Rejected as exc:
                 code = exc.status if exc.status < 0 else -32700
+                LOG.debug("MCP request rejected: method=%s code=%s reason=%s",
+                          _safe_log_atom(method), code,
+                          _safe_log_atom(exc.reason) if exc.reason is not None else "unspecified")
                 error = {"code": code, "message": "Request rejected"}
                 if exc.reason is not None:
                     error["data"] = {"reason": exc.reason}

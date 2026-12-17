@@ -7,11 +7,55 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from event_relay.completion import submit_completion
-from event_relay.core import Relay
+from event_relay.core import Rejected, Relay
 from event_relay.mcp_test import EventEndpoint, handler_for
 
 
 class MCPProfileTests(unittest.TestCase):
+    def test_openai_request_metadata_is_ignored_and_only_agent_hint_is_logged(self):
+        endpoint = EventEndpoint(":memory:", b"a" * 32)
+        self.addCleanup(endpoint.db.close)
+        metadata = {"openai/userAgent": "ChatGPT/1.2\nInjected: value",
+                    "openai/locale": "en-US", "openai/userLocation": {"city": "private-city"},
+                    "openai/subject": "private-subject", "openai/session": "private-session"}
+        with self.assertLogs("relay", level="DEBUG") as output:
+            result = endpoint.dispatch("tools/call", {"name": "relay_status", "arguments": {},
+                                         "_meta": metadata}, authenticated=True)
+        self.assertEqual(result["content"][0]["text"], "Event Relay is ready.")
+        logs = "\n".join(output.output)
+        self.assertIn("ChatGPT/1.2?Injected? value", logs)
+        for private_value in ("private-city", "private-subject", "private-session"):
+            self.assertNotIn(private_value, logs)
+
+    def test_invalid_or_unbounded_request_metadata_is_rejected(self):
+        endpoint = EventEndpoint(":memory:", b"a" * 32)
+        self.addCleanup(endpoint.db.close)
+        for metadata in ([], {str(index): None for index in range(17)}):
+            with self.subTest(metadata_type=type(metadata).__name__):
+                with self.assertRaises(Rejected) as rejected:
+                    endpoint.dispatch("tools/call", {"name": "relay_status", "arguments": {},
+                                            "_meta": metadata}, authenticated=True)
+                self.assertEqual(rejected.exception.status, -32602)
+                self.assertEqual(rejected.exception.reason, "invalid_request_metadata")
+
+    def test_callback_rejection_logs_only_origin_and_parent_path_wildcard(self):
+        endpoint = EventEndpoint(":memory:", b"a" * 32,
+                                 approved_urls=["https://subscriber.example.invalid/mcp/*"])
+        self.addCleanup(endpoint.db.close)
+        params = {"name": "session.finished", "arguments": {"source": "ha-test"},
+                  "delivery": {"mode": "webhook",
+                               "url": "https://subscriber.example.invalid/other/callback-unique?key=private-query",
+                               "secret": "whsec_" + base64.b64encode(b"s" * 32).decode()}}
+        with self.assertLogs("relay", level="WARNING") as output:
+            with self.assertRaises(Rejected) as rejected:
+                endpoint.dispatch("events/subscribe", params, authenticated=True)
+        self.assertEqual(rejected.exception.reason, "callback_not_allowlisted")
+        logs = "\n".join(output.output)
+        self.assertIn("origin=https://subscriber.example.invalid", logs)
+        self.assertIn("candidate_allowlist=https://subscriber.example.invalid/other/*", logs)
+        for private_value in ("callback-unique", "private-query", params["delivery"]["secret"]):
+            self.assertNotIn(private_value, logs)
+
     def test_delivery_ledger_stays_bounded_without_stalling_live_subscription(self):
         url, secret = "https://subscriber.example.invalid/events", b"b" * 32
         delivered = []
@@ -92,14 +136,17 @@ class MCPProfileTests(unittest.TestCase):
                                  {"events": {}, "tools": {}})
                 self.assertEqual(rpc(endpoint, "tools/list")["result"]["tools"][0]["name"],
                                  "relay_status")
-                self.assertEqual(rpc(endpoint, "tools/call", {"name": "relay_status"})
+                self.assertEqual(rpc(endpoint, "tools/call", {"name": "relay_status", "arguments": {},
+                                                               "_meta": {"openai/locale": "en-US",
+                                                                         "openai/userAgent": "ChatGPT/test"}})
                                  ["result"]["content"][0]["text"], "Event Relay is ready.")
                 self.assertEqual(rpc(endpoint, "tools/list", auth=b"bad"), 401)
                 self.assertEqual(rpc(endpoint, "events/list")["result"]["events"][0]["name"],
                                  "session.finished")
                 blocked = params | {"delivery": params["delivery"] | {"url": "https://127.0.0.1/"}}
                 self.assertEqual(rpc(endpoint, "events/subscribe", blocked)["error"]["code"], -32015)
-                subscription = rpc(endpoint, "events/subscribe", params)["result"]["id"]
+                subscription = rpc(endpoint, "events/subscribe", params | {"_meta": {
+                    "openai/userAgent": "ChatGPT/test"}})["result"]["id"]
                 self.assertEqual(rpc(endpoint, "events/subscribe", params)["result"]["id"], subscription)
             finally:
                 endpoint.db.close()

@@ -953,4 +953,47 @@ docker --context desktop-linux run --rm --pull=never --platform linux/arm64 --ne
 if ($LASTEXITCODE -ne 0) { throw 'Packaged HA event smoke failed' }
 ```
 
-This verifies the packaged ARM64 container and synthetic components. It does not verify a native Supervisor installation, live HA WebSocket, public issuer, ChatGPT login/discovery, a real tunnel, callback delivery or Radius wake. Leave HA listening off until authenticated discovery is confirmed. This candidate is prepared for one coherent commit to `relay-app-test`; `main` remains unchanged.
+This verifies the packaged ARM64 container and synthetic components. It does not verify a native Supervisor installation, live HA WebSocket, public issuer, ChatGPT login/discovery, a real tunnel, callback delivery or Radius wake. Leave HA listening off until authenticated discovery is confirmed.
+
+### 0.1.12 request metadata and callback diagnostics
+
+The 0.1.12 candidate accepts the bounded MCP `params._meta` object and removes it before operation-specific argument checks. The values do not influence authentication, scopes or tool behavior. At Debug level, `tools/call` logs a sanitized, self-reported `openai/userAgent` hint; initialize may log sanitized client name/version. Subject, session and location hints are deliberately omitted. The hint is not authenticated and must not be used for access control or as a durable identity. MCP rejections log method, code and internal reason at Debug. A missing callback allowlist is also noted at Debug during startup.
+
+When a callback destination fails the allowlist, a Warning now reports its HTTPS origin and a candidate exact-host path wildcard. It omits the final path segment and all query data; this is diagnostic guidance to review, not an automatic policy change. A prefix wildcard such as `https://receiver.example.invalid/mcp-events/*` matches child paths such as `/mcp-events/callback-123` while the host remains exact. It does not match the bare `/mcp-events` path. If the callback is under that stable base, add it to `inputs[].callback_urls`; the input can remain disabled. The HA source token is only needed when the HA WebSocket source itself is enabled.
+
+Local verification on 2026-12-17:
+
+- `.venv/Scripts/python.exe check.py`: **70 tests passed** on Python 3.13.14, including metadata acceptance/limits, sanitized client-hint logging, and callback origin/prefix redaction.
+- `ha-addon/validate-package.py`: passed Supervisor-shaped options, translations, and staged source/artifact checks.
+- `python -m compileall -q event_relay ha-addon/run.py ha-addon/authplane_clients.py ha-addon/smoke.py ha-addon/smoke-ha-event.py ha-addon/smoke-supervisor-options.py` and `git diff --check`: passed.
+- The ARM64 `0.1.12` image built from cached, digest-pinned inputs with no pull. BuildKit manifest-list digest and Docker local image ID: `sha256:1d4d8d34d527360069dc75a5d3856ac251d4e82f99707b5a4729083c8ef8ec88`; config digest: `sha256:74b8df0096d6f46b30db5265e523b0e35431077215fa4c96b2cd5b6e3392b051`; platform `linux/arm64`; size 361,971,517 bytes.
+- The packaged `smoke.py` OAuth/AuthPlane test passed in a disposable ARM64 container with `--network none`, no host ports, a read-only root, and temporary `/tmp`, `/data` and `/config`. It confirmed the new Debug startup note and all prior synthetic AuthPlane, client, user, Bearer and fail-closed cases.
+- The packaged `smoke-ha-event.py` passed in the same isolated image: authenticated MCP, a synthetic HA source event, signed callback delivery, unsubscribe and post-unsubscribe silence. The image was built from the App package; the callback transport was injected by the synthetic fixture, not a public connection.
+- Both smoke containers used `--rm`; the filtered post-run check found none remaining.
+
+Reproduce from the repository root:
+
+```powershell
+docker --context desktop-linux buildx build --pull=false --platform linux/arm64 --load `
+  --tag event-relay-ha-local:0.1.12-arm64-smoke --file ha-addon/Dockerfile ha-addon
+$smoke = (Resolve-Path ha-addon/smoke.py).Path
+docker --context desktop-linux run --rm --pull=never --platform linux/arm64 --network none --read-only `
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID `
+  --cap-add KILL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges `
+  --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /config:rw,nosuid,nodev,size=16m,mode=1777 `
+  --mount "type=bind,source=$smoke,target=/smoke.py,readonly" `
+  --entrypoint /usr/bin/timeout event-relay-ha-local:0.1.12-arm64-smoke 180s python /smoke.py
+$haSmoke = (Resolve-Path ha-addon/smoke-ha-event.py).Path
+docker --context desktop-linux run --rm --pull=never --platform linux/arm64 --network none --read-only `
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID `
+  --cap-add KILL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges `
+  --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /config:rw,nosuid,nodev,size=16m,mode=1777 `
+  --mount "type=bind,source=$haSmoke,target=/smoke-ha-event.py,readonly" `
+  --entrypoint python event-relay-ha-local:0.1.12-arm64-smoke /smoke-ha-event.py
+```
+
+These are synthetic local container checks. They do not prove live ChatGPT tool calls, remote event subscriptions, a live HA WebSocket, public callback delivery, or a Radius wake. The 0.1.11 release remains on `relay-app-test`; 0.1.12 is the next test-branch candidate. `main` was not changed.
