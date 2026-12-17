@@ -37,10 +37,10 @@ configuration:
     description: "Paste the private Relay token here or store it in /config/relay-bearer."
   introspection_client_id:
     name: AuthPlane introspection client ID
-    description: "Use the ID of Relay's private AuthPlane client for token checks, or /config/introspection-client-id. The ChatGPT client has its own ID."
+    description: "Optional with the bundled AuthPlane and default config: leave both introspection fields blank to create a private Relay client automatically. With a custom authplane.yaml, enter both values or provide both private files. This is separate from ChatGPT's client ID."
   introspection_client_secret:
     name: AuthPlane introspection client secret
-    description: "Use the secret of Relay's private AuthPlane client for token checks, or /config/introspection-client-secret."
+    description: "Optional with the bundled AuthPlane and default config: leave both introspection fields blank to create a private Relay client automatically. With a custom authplane.yaml, enter both values or provide both private files."
   authplane_admin_key:
     name: AuthPlane admin API key
     description: "Leave blank to reuse the private file or generate a key on first AuthPlane startup. Used only for private administration and user provisioning."

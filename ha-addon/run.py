@@ -128,6 +128,29 @@ def write_generated_file(target, contents):
     return target
 
 
+def replace_generated_file(target, contents):
+    """Atomically replace a private bootstrap record after validating its current file."""
+    if target.is_symlink():
+        raise AppConfigError("Generated credentials must be stored as regular files, without symlinks.")
+    if target.exists() and (not target.is_file() or target.stat().st_mode & 0o077):
+        raise AppConfigError("Generated credential file must be regular and readable only by its owner.")
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=target.parent, delete=False) as pending:
+            temporary = Path(pending.name)
+            os.chmod(temporary, 0o600)
+            pending.write(contents)
+            pending.flush()
+            os.fsync(pending.fileno())
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    if target.is_symlink() or not target.is_file() or target.stat().st_mode & 0o077:
+        raise AppConfigError("Generated credential file must be regular and readable only by its owner.")
+    return target
+
+
 def generated_secret(name):
     target = generated_directory() / name
     legacy = DATA / "authplane-private" / name
@@ -455,6 +478,218 @@ def local_introspection(client, password):
     return introspect
 
 
+def configured_credential(config, name):
+    option = CREDENTIALS[name]
+    if config[option] or any(entry["name"] == option for entry in config["credentials"]):
+        return True
+    path = operator_file(name)
+    return path.exists() or path.is_symlink()
+
+
+def authplane_cli(config, provider_config, env, *arguments):
+    command = ["/opt/authplane/authserver"]
+    if provider_config.is_file():
+        command.extend(("--config", str(provider_config)))
+    command.extend(arguments)
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, timeout=12, check=False)
+    except subprocess.TimeoutExpired:
+        raise AppConfigError("AuthPlane setup: the private admin CLI timed out. Check AuthPlane startup.") from None
+    except OSError:
+        raise AppConfigError("AuthPlane setup: the bundled private admin CLI could not run.") from None
+    if result.returncode:
+        raise AppConfigError(
+            f"AuthPlane setup: the private admin CLI failed (exit {result.returncode}). Check AuthPlane startup and private state."
+        )
+    if len(result.stdout) > LIMIT or len(result.stderr) > LIMIT:
+        raise AppConfigError("AuthPlane setup: the private admin CLI returned an oversized response.")
+    return result.stdout, result.stderr
+
+
+def parse_authplane_client_create(output, error_output):
+    def field_values(field, minimum):
+        pattern = (rb"(?:^|[\s,])" + field + rb"=([A-Za-z0-9._-]{"
+                   + str(minimum).encode() + rb",256})(?=$|[\s,])")
+        return re.findall(pattern, output)
+
+    identifiers = field_values(b"id", 8)
+    secrets_found = field_values(b"client_secret", 32)
+    if (len(identifiers) != 1 or len(secrets_found) != 1
+            or secrets_found[0] in error_output):
+        raise ValueError("unexpected CLI response")
+    return identifiers[0].decode("ascii"), secrets_found[0].decode("ascii")
+
+
+def authplane_admin_json(env, path):
+    connection = HTTPConnection("127.0.0.1", 9001, timeout=2)
+    try:
+        connection.request("GET", path, headers={
+            "Authorization": "Bearer " + env["AUTHPLANE_ADMIN_API_KEY"],
+        })
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise AppConfigError("AuthPlane setup: the private Admin API rejected its local request.")
+            body = response.read(LIMIT + 1)
+            if len(body) > LIMIT:
+                raise AppConfigError("AuthPlane setup: the private Admin API returned an oversized response.")
+        return json.loads(body, object_pairs_hook=unique_object)
+    except AppConfigError:
+        raise
+    except (HTTPException, OSError, ValueError, Rejected):
+        raise AppConfigError("AuthPlane setup: the private Admin API did not return valid local data.") from None
+    finally:
+        connection.close()
+
+
+def authplane_resources(config, provider_config, env):
+    output, _ = authplane_cli(config, provider_config, env, "admin", "resource", "list", "--json")
+    try:
+        document = json.loads(output, object_pairs_hook=unique_object)
+        resources = document if type(document) is list else document.get("resources")
+        matches = [item for item in resources if type(item) is dict and item.get("uri") == config["resource"]]
+    except (AttributeError, TypeError, UnicodeDecodeError, ValueError, Rejected):
+        raise AppConfigError("AuthPlane setup: could not read the private resource list.") from None
+    if len(matches) != 1:
+        raise AppConfigError("AuthPlane setup: AuthPlane must contain exactly one resource matching the configured MCP URL.")
+    slug = matches[0].get("slug")
+    if type(slug) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", slug):
+        raise AppConfigError("AuthPlane setup: the matching resource has an invalid local slug.")
+    return slug
+
+
+def authplane_clients(env):
+    document = authplane_admin_json(env, "/admin/clients")
+    clients = document if type(document) is list else document.get("clients", document.get("items", document.get("data")))
+    if type(clients) is not list or any(type(client) is not dict for client in clients):
+        raise AppConfigError("AuthPlane setup: the private Admin API returned an invalid client list.")
+    return clients
+
+
+def verify_introspection_client(env, client):
+    matches = [item for item in authplane_clients(env)
+               if item.get("name") == client["client_name"] and item.get("id") == client["client_id"]]
+    if len(matches) != 1:
+        raise AppConfigError("AuthPlane setup: the saved introspection client is missing or changed; review its private state.")
+    remote = matches[0]
+    if (remote.get("grant_types") != ["client_credentials"]
+            or remote.get("token_endpoint_auth_method") != "client_secret_basic"
+            or remote.get("scope") != "relay:events"
+            or remote.get("status") != "active"):
+        raise AppConfigError("AuthPlane setup: the introspection client grant, authentication, scope, or status changed.")
+
+
+def ensure_introspection_binding(config, provider_config, env, client, allow_initial_bind):
+    resource_slug = authplane_resources(config, provider_config, env)
+    if resource_slug != client["resource_slug"]:
+        raise AppConfigError("AuthPlane setup: the saved introspection client is bound to a different resource.")
+    verify_introspection_client(env, client)
+    policy = authplane_admin_json(env, f"/admin/resources/{resource_slug}/policy/runtime/client-ids")
+    client_ids = policy.get("client_ids") if type(policy) is dict else None
+    if type(client_ids) is not list or any(type(value) is not str for value in client_ids):
+        raise AppConfigError("AuthPlane setup: the private resource policy is invalid.")
+    if client["client_id"] not in client_ids:
+        if not allow_initial_bind:
+            raise AppConfigError("AuthPlane setup: the saved introspection client's resource binding was removed; review and restore it explicitly.")
+        authplane_cli(config, provider_config, env, "admin", "resource", "runtime-client", "add",
+                      "--slug", resource_slug, "--client-id", client["client_id"])
+        policy = authplane_admin_json(env, f"/admin/resources/{resource_slug}/policy/runtime/client-ids")
+        client_ids = policy.get("client_ids") if type(policy) is dict else None
+        if type(client_ids) is not list or client["client_id"] not in client_ids:
+            raise AppConfigError("AuthPlane setup: the introspection client could not be bound to the exact MCP resource.")
+
+
+def generated_introspection_client(config):
+    path = generated_directory() / "introspection-client.json"
+    if path.is_symlink():
+        raise AppConfigError("AuthPlane setup: the generated introspection credential must be a regular private file.")
+    if not path.exists():
+        return None
+    try:
+        if not path.is_file() or path.stat().st_mode & 0o077:
+            raise ValueError("unsafe file")
+        document = json.loads(read_bounded(path, 2048), object_pairs_hook=unique_object)
+        if (type(document) is not dict
+                or set(document) != {"schema_version", "issuer", "resource", "resource_slug", "client_name",
+                                    "client_id", "client_secret", "binding_state"}
+                or type(document["schema_version"]) is not int or document["schema_version"] != 1
+                or document["issuer"] != config["issuer"] or document["resource"] != config["resource"]
+                or type(document["resource_slug"]) is not str
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", document["resource_slug"])
+                or type(document["client_name"]) is not str
+                or document["client_name"] != "event-relay-introspection"
+                or type(document["client_id"]) is not str
+                or not re.fullmatch(r"[A-Za-z0-9._-]{8,256}", document["client_id"])
+                or type(document["client_secret"]) is not str
+                or not re.fullmatch(r"[A-Za-z0-9._-]{32,256}", document["client_secret"])
+                or type(document["binding_state"]) is not str
+                or document["binding_state"] not in ("pending", "active")):
+            raise ValueError("invalid credential record")
+    except (OSError, TypeError, ValueError, Rejected):
+        raise AppConfigError("AuthPlane setup: the saved introspection credential is invalid or unreadable.") from None
+    return document
+
+
+def resolve_introspection_credentials(config, provider_config, env, custom_provider_config):
+    names = ("introspection-client-id", "introspection-client-secret")
+    provided = [configured_credential(config, name) for name in names]
+    if any(provided):
+        if not all(provided):
+            raise AppConfigError("AuthPlane introspection: provide both client ID and secret, or leave both empty for automatic setup.")
+        return (secret(config, names[0], minimum=8).decode("ascii"),
+                secret(config, names[1]).decode("ascii"))
+
+    if custom_provider_config:
+        raise AppConfigError(
+            "AuthPlane introspection: provide both credentials for a custom authplane.yaml; automatic client setup requires the bundled default configuration."
+        )
+    client = generated_introspection_client(config)
+    created = False
+    if client is None:
+        resource_slug = authplane_resources(config, provider_config, env)
+        name = "event-relay-introspection"
+        if any(item.get("client_name", item.get("name")) == name for item in authplane_clients(env)):
+            raise AppConfigError(
+                "AuthPlane setup: a client with the Relay introspection name already exists but its private secret was not saved. Provide both credentials or remove the orphan through the private Admin API."
+            )
+        output, error_output = authplane_cli(
+            config, provider_config, env, "admin", "client", "create", "--name", name,
+            "--grant-types", "client_credentials", "--auth-method", "client_secret_basic",
+            "--scope", "relay:events")
+        try:
+            client_id, client_secret = parse_authplane_client_create(output, error_output)
+            client = {
+                "schema_version": 1,
+                "issuer": config["issuer"],
+                "resource": config["resource"],
+                "resource_slug": resource_slug,
+                "client_name": name,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "binding_state": "pending",
+            }
+            target = generated_directory() / "introspection-client.json"
+            write_generated_file(target, (json.dumps(client, sort_keys=True) + "\n").encode("utf-8"))
+            saved = generated_introspection_client(config)
+            if saved != client:
+                raise ValueError("saved client differs")
+            created = True
+        except (UnicodeDecodeError, ValueError):
+            raise AppConfigError(
+                "AuthPlane setup: client creation returned an unexpected response; no credential was logged. Check private AuthPlane state."
+            ) from None
+        LOG.log(NOTICE, "Created the resource-bound AuthPlane introspection client in protected App configuration.")
+    if client["binding_state"] == "active":
+        ensure_introspection_binding(config, provider_config, env, client, allow_initial_bind=False)
+    else:
+        verify_introspection_client(env, client)
+        ensure_introspection_binding(config, provider_config, env, client, allow_initial_bind=True)
+        client["binding_state"] = "active"
+        if created or generated_introspection_client(config)["binding_state"] == "pending":
+            replace_generated_file(generated_directory() / "introspection-client.json",
+                                  (json.dumps(client, sort_keys=True) + "\n").encode("utf-8"))
+    return client["client_id"], client["client_secret"]
+
+
 def terminate(child):
     if child.poll() is None:
         child.terminate()
@@ -623,12 +858,13 @@ def run():
             owners = ({grant["subject"]: grant["sources"] for grant in grants} if grants or managed or blocked else
                       {config["owner"]: {"fixture", source_name} if ha_active else {"fixture"}})
             event_grants = {grant["subject"]: grant["events"] for grant in grants}
+            introspection_id, introspection_secret = resolve_introspection_credentials(
+                config, provider_config, env, custom_provider_config)
             oauth = oauth_type(
                 resource=config["resource"], issuer=config["issuer"],
                 metadata_url="https://" + parsed.netloc + METADATA + parsed.path.rstrip("/"),
                 owners=owners, event_grants=event_grants,
-                introspect=local_introspection(secret(config, "introspection-client-id", minimum=8).decode("ascii"),
-                                               secret(config, "introspection-client-secret").decode("ascii")),
+                introspect=local_introspection(introspection_id, introspection_secret),
                 verify_token=AuthPlaneTokenVerifier(issuer_pem),
             )
         elif mode == "scoped_bearer":

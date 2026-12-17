@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.1.9"
+version: "0.1.10"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
