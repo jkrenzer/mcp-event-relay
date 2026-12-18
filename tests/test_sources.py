@@ -1,5 +1,6 @@
 import base64
 from contextlib import closing
+import hashlib
 import hmac
 import json
 from pathlib import Path
@@ -188,6 +189,65 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(adapter.ingest_webhook(registry, "owner", "webhook", second, values.append,
                                                 **signed(second, "receipt-two", 161)), 202)
         self.assertEqual(len(values), 2)
+
+    def test_signed_replay_identity_is_scoped_by_owner_and_source(self):
+        now = 100
+        first = WebhookSource(b"a" * 32, {"ha.event"}, clock=lambda: now)
+        second = WebhookSource(b"b" * 32, {"ha.event"}, clock=lambda: now)
+        registry = SourceRegistry()
+        self.addCleanup(registry.close)
+        registry.register("owner-a", "ha-radius-wake", first)
+        registry.register("owner-b", "radius-canary", second)
+        accepted = []
+
+        def signed(adapter, key, body):
+            message_id, timestamp = "shared-message-id", str(now)
+            digest = hmac.digest(key, f"{message_id}.{timestamp}.".encode() + body, "sha256")
+            return adapter.ingest_webhook(
+                registry, "owner-a" if adapter is first else "owner-b",
+                "ha-radius-wake" if adapter is first else "radius-canary", body, accepted.append,
+                message_id=message_id, timestamp=timestamp,
+                signature="v1," + base64.b64encode(digest).decode(),
+            )
+
+        body = wire({"type": "ha.event", "timestamp": NOW, "payload": {
+            "event_type": "ha.reminder", "data": {"state": "on"},
+        }})
+        self.assertEqual(signed(first, b"a" * 32, body), 202)
+        self.assertEqual(signed(second, b"b" * 32, body), 202)
+        self.assertEqual(signed(first, b"a" * 32, body), 200)
+        self.assertEqual(signed(second, b"b" * 32, body), 200)
+        self.assertEqual([item["source"] for item in accepted], ["ha-radius-wake", "radius-canary"])
+
+    def test_scoped_replay_receipt_does_not_alias_another_sources_legacy_id(self):
+        now = 100
+        first = WebhookSource(b"a" * 32, {"ha.event"}, clock=lambda: now)
+        second = WebhookSource(b"b" * 32, {"ha.event"}, clock=lambda: now)
+        registry = SourceRegistry()
+        self.addCleanup(registry.close)
+        registry.register("owner-a", "source-a", first)
+        registry.register("owner-b", "source-b", second)
+        accepted = []
+        body = wire({"type": "ha.event", "timestamp": NOW,
+                     "payload": {"event_type": "ha.reminder", "data": {"state": "on"}}})
+
+        def signed(adapter, owner, source, key, message_id):
+            timestamp = str(now)
+            digest = hmac.digest(key, f"{message_id}.{timestamp}.".encode() + body, "sha256")
+            return adapter.ingest_webhook(
+                registry, owner, source, body, accepted.append,
+                message_id=message_id, timestamp=timestamp,
+                signature="v1," + base64.b64encode(digest).decode(),
+            )
+
+        self.assertEqual(signed(first, "owner-a", "source-a", b"a" * 32, "first-id"), 202)
+        # This equals the old unprefixed scoped storage key for the first route.
+        legacy_collision = hashlib.sha256(json.dumps(
+            ["owner-a", "source-a", "first-id"], separators=(",", ":"), ensure_ascii=True,
+        ).encode("ascii")).hexdigest()
+        self.assertEqual(signed(second, "owner-b", "source-b", b"b" * 32,
+                                legacy_collision), 202)
+        self.assertEqual(len(accepted), 2)
 
     def test_ha_and_mqtt_filters_and_reconnect(self):
         registry = SourceRegistry()

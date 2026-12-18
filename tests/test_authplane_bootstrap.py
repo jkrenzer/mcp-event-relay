@@ -187,28 +187,145 @@ class AuthPlaneBootstrapTests(unittest.TestCase):
         parsed = relay_run.options()
         self.assertEqual(parsed["inputs"][0]["callback_urls"], options["inputs"][0]["callback_urls"])
 
-    def test_one_scoped_signed_webhook_source_is_accepted_by_app_options(self):
+    def test_independent_scoped_signed_webhook_sources_are_accepted_by_app_options(self):
         options = {
             "auth_mode": "scoped_bearer",
-            "owner": "radius-owner",
-            "relay_bearer": "b" * 40,
-            "bearer_sources": ["radius-canary"],
-            "bearer_events": ["relay.source.v1"],
-            "webhook_inputs": [{
+            "bearer_grants": [
+                {"owner": "radius-owner", "token": "b" * 40,
+                 "sources": ["ha-radius-wake"], "events": ["relay.source.v1"]},
+                {"owner": "canary-owner", "token": "c" * 40,
+                 "sources": ["radius-canary"], "events": ["relay.source.v1"]},
+            ],
+            "webhook_inputs": [
+                {"name": "ha-radius-wake", "owner": "radius-owner",
+                 "events": ["ha.event"], "secret": "s" * 32, "discover_for_ha": True},
+                {
                 "name": "radius-canary",
-                "owner": "radius-owner",
+                "owner": "canary-owner",
                 "events": ["coding.agent.turn_stopped"],
-                "secret": "s" * 32,
-            }],
+                "secret": "t" * 32,
+                "discover_for_ha": False,
+                },
+            ],
         }
         (self.data_dir / "options.json").write_text(json.dumps(options), encoding="utf-8")
         parsed = relay_run.options()
         self.assertEqual(parsed["webhook_inputs"], options["webhook_inputs"])
-        self.assertEqual(parsed["bearer_sources"], ["radius-canary"])
+        self.assertEqual(parsed["bearer_grants"], options["bearer_grants"])
+        self.assertEqual(relay_run.webhook_discovery_sources(parsed["webhook_inputs"]),
+                         ("ha-radius-wake",))
+        self.assertEqual(relay_run.webhook_discovery_sources([
+            {"name": "radius-canary"},
+        ]), ())
+        self.assertEqual(relay_run.webhook_discovery_sources([
+            {"name": "radius-canary", "discover_for_ha": True,
+             "events": ["coding.agent.turn_stopped"]},
+        ]), ())
 
-        too_many = options | {"webhook_inputs": options["webhook_inputs"] * 2}
+        duplicate = options | {"webhook_inputs": options["webhook_inputs"] + [
+            options["webhook_inputs"][0] | {"owner": "other-owner"},
+        ]}
+        (self.data_dir / "options.json").write_text(json.dumps(duplicate), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "unique source name"):
+            relay_run.options()
+
+        invalid_discovery = options | {"webhook_inputs": [
+            options["webhook_inputs"][0] | {"discover_for_ha": "yes"},
+        ]}
+        (self.data_dir / "options.json").write_text(json.dumps(invalid_discovery), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "discovery toggle"):
+            relay_run.options()
+
+        duplicate_discovery = options | {"webhook_inputs": [
+            options["webhook_inputs"][0],
+            options["webhook_inputs"][1] | {
+                "name": "second-forwarder", "owner": "second-owner",
+                "events": ["ha.event"], "discover_for_ha": True,
+            },
+        ]}
+        (self.data_dir / "options.json").write_text(json.dumps(duplicate_discovery), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "at most one discovered source"):
+            relay_run.options()
+
+        manual_discovery = options | {"webhook_inputs": [
+            options["webhook_inputs"][0] | {"discover_for_ha": False},
+            options["webhook_inputs"][1] | {"discover_for_ha": True},
+        ]}
+        (self.data_dir / "options.json").write_text(json.dumps(manual_discovery), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "reserved for one Forwarder source"):
+            relay_run.options()
+
+        duplicate_keys = options | {"webhook_inputs": [
+            options["webhook_inputs"][0],
+            options["webhook_inputs"][1] | {"secret": "s" * 32},
+        ]}
+        (self.data_dir / "options.json").write_text(json.dumps(duplicate_keys), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "distinct signing key"):
+            parsed = relay_run.options()
+            relay_run.resolve_webhook_keys(parsed["webhook_inputs"])
+
+        (self.config_dir / "shared-source.key").write_text("s" * 32, encoding="ascii")
+        duplicate_inline_and_file = options | {"webhook_inputs": [
+            options["webhook_inputs"][0],
+            options["webhook_inputs"][1] | {"secret": "", "secret_file": "shared-source.key"},
+        ]}
+        (self.data_dir / "options.json").write_text(json.dumps(duplicate_inline_and_file), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "distinct signing key"):
+            parsed = relay_run.options()
+            relay_run.resolve_webhook_keys(parsed["webhook_inputs"])
+
+        too_many = options | {"webhook_inputs": options["webhook_inputs"] * 9}
         (self.data_dir / "options.json").write_text(json.dumps(too_many), encoding="utf-8")
-        with self.assertRaisesRegex(relay_run.AppConfigError, "configure one source"):
+        with self.assertRaisesRegex(ValueError, "oversized structured app settings"):
+            relay_run.options()
+
+    def test_source_capacity_includes_active_home_assistant_input(self):
+        with self.assertRaisesRegex(relay_run.AppConfigError, "share a 16-source limit"):
+            relay_run.ensure_source_capacity([{}] * 16, True)
+        relay_run.ensure_source_capacity([{}] * 16, False)
+
+    def test_options_validate_webhook_key_reference_without_reading_secret(self):
+        options = {
+            "auth_mode": "scoped_bearer",
+            "bearer_grants": [{"owner": "relay-owner", "token": "b" * 40,
+                               "sources": ["forwarder"], "events": ["relay.source.v1"]}],
+            "webhook_inputs": [{"name": "forwarder", "owner": "relay-owner",
+                                "events": ["ha.event"], "secret": "s" * 32}],
+        }
+        (self.data_dir / "options.json").write_text(json.dumps(options), encoding="utf-8")
+        with patch.object(relay_run, "credential_bytes", side_effect=AssertionError("secret read too early")):
+            self.assertEqual(relay_run.options()["webhook_inputs"], options["webhook_inputs"])
+
+    def test_disabled_structured_ha_input_does_not_block_same_webhook_source_name(self):
+        options = {
+            "auth_mode": "scoped_bearer",
+            "bearer_grants": [{"owner": "relay-owner", "token": "b" * 40,
+                               "sources": ["homeassistant"], "events": ["relay.source.v1"]}],
+            "webhook_inputs": [{"name": "homeassistant", "owner": "relay-owner",
+                                "events": ["ha.event"], "secret": "s" * 32}],
+            "inputs": [{"name": "homeassistant", "kind": "homeassistant-event",
+                        "enabled": False, "allowed_events": [],
+                        "websocket_url": "ws://homeassistant:8123/api/websocket"}],
+        }
+        (self.data_dir / "options.json").write_text(json.dumps(options), encoding="utf-8")
+        parsed = relay_run.options()
+        self.assertEqual(parsed["webhook_inputs"][0]["name"], "homeassistant")
+        self.assertFalse(parsed["ha_events_enabled"])
+
+    def test_active_structured_ha_input_rejects_same_webhook_source_name(self):
+        options = {
+            "auth_mode": "scoped_bearer",
+            "bearer_grants": [{"owner": "relay-owner", "token": "b" * 40,
+                               "sources": ["homeassistant"], "events": ["relay.source.v1"]}],
+            "webhook_inputs": [{"name": "homeassistant", "owner": "relay-owner",
+                                "events": ["ha.event"], "secret": "s" * 32}],
+            "inputs": [{"name": "homeassistant", "kind": "homeassistant-event",
+                        "enabled": True, "owner": "relay-owner", "token": "h" * 40,
+                        "allowed_events": ["state_changed"],
+                        "callback_urls": ["https://events.example.invalid/mcp/*"]}],
+        }
+        (self.data_dir / "options.json").write_text(json.dumps(options), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "cannot reuse the Home Assistant input source name"):
             relay_run.options()
 
     def test_existing_single_callback_option_remains_accepted(self):

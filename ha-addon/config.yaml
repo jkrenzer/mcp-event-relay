@@ -107,6 +107,7 @@ schema:
       events: [str]
       secret: password?
       secret_file: str?
+      discover_for_ha: bool?
   inputs:
     - name: str
       kind: list(homeassistant-event)

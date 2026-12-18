@@ -92,6 +92,8 @@ def announce_webhook_source(source):
         return None
     finally:
         connection.close()
+
+
     try:
         identity = discovery_uuid(data)
     except ValueError:
@@ -99,6 +101,20 @@ def announce_webhook_source(source):
         return None
     LOG.info("Supervisor discovery announced the local Event Relay Forwarder source.")
     return identity
+
+
+def webhook_discovery_sources(entries):
+    """Return only explicitly opted-in HA integration sources for discovery."""
+    return tuple(entry["name"] for entry in entries
+                 if entry.get("discover_for_ha", False) is True
+                 and entry.get("name") != "radius-canary"
+                 and entry.get("events") == ["ha.event"])
+
+
+def ensure_source_capacity(webhook_inputs, ha_active):
+    """Keep the shared Relay source registry within its fixed capacity."""
+    if len(webhook_inputs) + int(ha_active) > 16:
+        raise AppConfigError("Event sources: signed webhook inputs and the active HA input share a 16-source limit.")
 
 
 def withdraw_webhook_discovery(identity):
@@ -246,6 +262,27 @@ def credential_bytes(entry, inline, reference, maximum):
     return read_bounded(path, maximum + 2).rstrip(b"\r\n")
 
 
+def resolve_webhook_keys(entries):
+    """Resolve each producer key once, in the unprivileged runtime, for registration."""
+    resolved = {}
+    fingerprints = set()
+    for index, entry in enumerate(entries, 1):
+        location = f"Signed webhook input {index}"
+        try:
+            key = credential_bytes(entry, "secret", "secret_file", 64)
+        except UnicodeEncodeError:
+            raise AppConfigError(f"{location}: signing key must be 32–64 printable ASCII characters.") from None
+        if (not 32 <= len(key) <= 64
+                or any(not 33 <= byte <= 126 for byte in key)):
+            raise AppConfigError(f"{location}: signing key must be 32–64 printable ASCII characters.")
+        fingerprint = sha256(key).digest()
+        if fingerprint in fingerprints:
+            raise AppConfigError("Signed webhook inputs: each source must use a distinct signing key.")
+        fingerprints.add(fingerprint)
+        resolved[entry["name"]] = key
+    return resolved
+
+
 def structured_settings(config):
     for group in ("credentials", "bearer_grants", "oauth_grants", "oauth_users", "oauth_clients",
                   "webhook_inputs", "inputs"):
@@ -304,19 +341,41 @@ def structured_settings(config):
         raise AppConfigError("OAuth clients: select OAuth and Run private AuthPlane before managing clients.")
     webhook_inputs = config["webhook_inputs"]
     if webhook_inputs:
-        if (len(webhook_inputs) != 1 or config["auth_mode"] not in ("oauth", "scoped_bearer")):
-            raise AppConfigError("Signed forwarder input: configure one source and enable OAuth or scoped Bearer authentication.")
-        source_entry = webhook_inputs[0]
-        if (source_entry.keys() - {"name", "owner", "events", "secret", "secret_file"}
-                or type(source_entry.get("name")) is not str or not NAME.fullmatch(source_entry["name"])
-                or type(source_entry.get("owner")) is not str or not valid_owner(source_entry["owner"])
-                or source_entry["owner"] == "synthetic"
-                or type(source_entry.get("events")) is not list
-                or not 1 <= len(source_entry["events"]) <= 16
-                or any(type(event) is not str or not NAME.fullmatch(event) for event in source_entry["events"])
-                or len(set(source_entry["events"])) != len(source_entry["events"])):
-            raise AppConfigError("Signed forwarder input: check the unique source name, owner and exact event types.")
-        selected_credential(source_entry, "secret", "secret_file", "Signed forwarder shared key")
+        if config["auth_mode"] not in ("oauth", "scoped_bearer"):
+            raise AppConfigError("Signed webhook inputs: enable OAuth or scoped Bearer authentication.")
+        webhook_names = set()
+        discovery_names = []
+        for index, source_entry in enumerate(webhook_inputs, 1):
+            location = f"Signed webhook input {index}"
+            source_name = source_entry.get("name")
+            events = source_entry.get("events")
+            if (source_entry.keys() - {"name", "owner", "events", "secret", "secret_file",
+                                      "discover_for_ha"}
+                    or type(source_entry.get("discover_for_ha", False)) is not bool
+                    or type(source_name) is not str or not NAME.fullmatch(source_name)
+                    or source_name in webhook_names
+                    or type(source_entry.get("owner")) is not str
+                    or not valid_owner(source_entry["owner"])
+                    or source_entry["owner"] == "synthetic"
+                    or type(events) is not list
+                    or not 1 <= len(events) <= 16
+                    or any(type(event) is not str or not NAME.fullmatch(event) for event in events)
+                    or len(set(events)) != len(events)):
+                raise AppConfigError(
+                    f"{location}: check its unique source name, owner, discovery toggle and "
+                    "1–16 exact event types."
+                )
+            selected_credential(source_entry, "secret", "secret_file", location + " signing key")
+            if source_entry.get("discover_for_ha", False):
+                if source_name == "radius-canary" or events != ["ha.event"]:
+                    raise AppConfigError(
+                        f"{location}: HA discovery is reserved for one Forwarder source "
+                        "that accepts only the Relay event type ha.event."
+                    )
+                discovery_names.append(source_name)
+            webhook_names.add(source_name)
+        if len(discovery_names) > 1:
+            raise AppConfigError("HA discovery: configure at most one discovered source per Relay App.")
     inputs = config["inputs"]
     if inputs:
         if len(inputs) != 1 or any(config[key] for key in (
@@ -370,6 +429,20 @@ def structured_settings(config):
         config.update(owner=entry.get("owner") or config["owner"], ha_events_enabled=entry["enabled"],
                       ha_allowed_events=entry.get("allowed_events", []),
                       ha_websocket_url=entry.get("websocket_url", ""), ha_callback_url=entry.get("callback_url", ""))
+    else:
+        webhook_names = {entry["name"] for entry in webhook_inputs}
+        if config["ha_events_enabled"] and HAEventAllowlist(config["ha_allowed_events"]).subscriptions():
+            if "ha" in webhook_names:
+                raise AppConfigError("Source names: signed webhook inputs cannot reuse the legacy HA source name 'ha'.")
+    if inputs and webhook_inputs and config["ha_events_enabled"] and bool(
+        HAEventAllowlist(config["ha_allowed_events"]).subscriptions()
+    ):
+        input_name = inputs[0]["name"]
+        if input_name in {entry["name"] for entry in webhook_inputs}:
+            raise AppConfigError("Source names: a signed webhook input cannot reuse the Home Assistant input source name.")
+    active_ha = config["ha_events_enabled"] and bool(
+        HAEventAllowlist(config["ha_allowed_events"]).subscriptions())
+    ensure_source_capacity(webhook_inputs, active_ha)
 
 
 def secret(config, name, *, minimum=32, maximum=256, generate=False):
@@ -1051,6 +1124,7 @@ def run():
         if ha_active or config["webhook_inputs"]:
             registry = SourceRegistry(DATA / "relay-state" / "relay.sqlite")
             cleanup.callback(registry.close)
+        webhook_keys = resolve_webhook_keys(config["webhook_inputs"])
         for entry in config["webhook_inputs"]:
             source = entry["name"]
             owner = subjects.get(entry["owner"], entry["owner"]) if isinstance(oauth, OAuthResource) else entry["owner"]
@@ -1058,7 +1132,7 @@ def run():
                 raise AppConfigError(
                     "Signed forwarder input: its owner needs relay.source.v1 access for this source."
                 )
-            key = credential_bytes(entry, "secret", "secret_file", 64)
+            key = webhook_keys[entry["name"]]
             adapter = WebhookSource(key, set(entry["events"]))
             registry.register(owner, source, adapter)
             webhook_sources[source] = (registry, adapter, owner)
@@ -1096,8 +1170,8 @@ def run():
                              bind_source=bind_source, webhook_sources=webhook_sources) as (server, _):
             if config["edge_oauth"] or config["edge_mcp"] or webhook_sources:
                 start_edge(cleanup, config)
-            if webhook_sources:
-                identity = announce_webhook_source(next(iter(webhook_sources)))
+            for source_name in webhook_discovery_sources(config["webhook_inputs"]):
+                identity = announce_webhook_source(source_name)
                 if identity is not None:
                     cleanup.callback(withdraw_webhook_discovery, identity)
             if config["tunnel"]:

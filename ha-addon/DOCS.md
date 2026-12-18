@@ -33,6 +33,7 @@ webhook_inputs:
     events:
       - coding.agent.turn_stopped
     secret_file: radius-canary.key
+    discover_for_ha: false
 ```
 
 For a YAML-managed user, add `radius-canary` under that user's
@@ -41,13 +42,30 @@ Do not use the managed username as an `oauth_grants[].subject`: that field
 must contain the actual OAuth `sub`. For an unmanaged OAuth identity, set
 `webhook_inputs[].owner` and `oauth_grants[].subject` to the exact same `sub`,
 then grant source `radius-canary` and event `relay.source.v1` there.
+For the Home Assistant Forwarder integration, create a separate source entry
+with event type `ha.event`, its own signing key and owner grant, and set
+`discover_for_ha: true`. That flag advertises only the secret-free local route
+to the integration. Manual producers such as `radius-canary` should leave it
+false. Different producers must use distinct source names and signing keys.
 
-The source key must be a random 32–64 byte value and must match the producer's
-key. Store the App copy in the App configuration folder (`/config`) and refer
-to it by filename only. The OAuth grant is separate: it lets this existing
+The Forwarder source key must be a fresh, independent random value of 32–64
+printable ASCII characters and must match the integration's key exactly. Do
+not reuse the legacy HA WebSocket token. Store the App copy in the App
+configuration folder (`/config`) and refer to it by filename only. The OAuth
+grant is separate: it lets this existing
 MCP identity subscribe to `relay.source.v1` for `radius-canary`. The
 webhook-source key is not the ChatGPT OAuth client secret, MCP access token,
 or callback signing secret.
+
+For a Forwarder source, use `events: [ha.event]` in the App's
+`webhook_inputs` entry and enable `discover_for_ha` only for that source. In
+the Forwarder integration options, select the actual Home Assistant event
+names and the fields to project. The integration wraps each selected event as
+the fixed Relay type `ha.event`; these are separate layers of event selection.
+Keep the legacy App-side HA WebSocket input disabled during migration. Preserve
+the existing exact OpenAI callback allowlist in `inputs[].callback_urls` if
+ChatGPT MCP Events subscriptions use it; this outbound callback allowlist is
+independent of webhook ingress and is still needed while the HA input is off.
 
 Keep the existing exact OpenAI callback URL in the HA input's
 `inputs[].callback_urls`, even while that input has `enabled: false`. The
@@ -129,13 +147,20 @@ link as an installable release until a reviewed version is published. See the
 contract and migration status.
 
 When migrating, first configure the App's `webhook_inputs` source with the
-same name, owner grant for `relay.source.v1`, allowed exact event types, and a
-private shared key file. Then set up the integration and confirm its target.
-Verify one synthetic event end to end before disabling the legacy App-side HA
-input. Never enable both producers during normal use because they can forward
-the same HA event twice. Roll back by disabling/removing the integration, then
-re-enable the old App-side input only after verifying its previous token,
-scope and callback configuration.
+same source name and owner grant for `relay.source.v1`. For the Forwarder
+integration, the Relay ingress event type is exactly `ha.event`; the original
+Home Assistant event name is carried inside the projected payload. Create a
+fresh independent random signing key of 32–64 printable ASCII characters,
+configure the same key in the App source and the integration, and keep it in
+the respective secret fields/files. Do not copy or reuse the old Home Assistant
+WebSocket access token as this signing key: that token only authenticates the
+legacy App-to-Home-Assistant WebSocket connection. Keep the existing event
+selection and field projection in the Forwarder, then verify one synthetic
+event end to end before disabling the legacy App-side HA input. Never enable
+both producers during normal use because they can forward the same HA event
+twice. Roll back by disabling/removing the integration, then re-enable the old
+App-side input only after verifying its previous token, scope and callback
+configuration.
 
 Configure the HA source under **Event input modules**. The App supports one Home Assistant input. Set its name, owner, and up to 16 exact event names or a nonempty prefix ending in `*`. An empty list opens no connection. Keep **enabled** false until OAuth discovery and the callback allowlist are ready. Prefer exact names to limit upstream traffic.
 

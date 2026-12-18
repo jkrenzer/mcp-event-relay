@@ -137,13 +137,20 @@ class SourceRegistry:
             replay_fingerprint = replay_digest
             with self._db:
                 self._db.execute("DELETE FROM webhook_seen WHERE expires_at<=?", (now,))
-            replay_previous = self._db.execute(
-                "SELECT digest FROM webhook_seen WHERE id=?", (replay_id,)
-            ).fetchone()
-            if replay_previous is not None:
-                if replay_previous[0] != replay_fingerprint:
-                    raise Rejected(409)
-                return 200
+            scoped_identity = "v2:" + hashlib.sha256(json.dumps(
+                [owner, source, replay_id], separators=(",", ":"), ensure_ascii=True,
+            ).encode("ascii")).hexdigest()
+            # Old releases keyed receipts by message ID alone. Continue checking
+            # that legacy key during its expiry window so an upgrade cannot
+            # make a still-valid signed request replayable.
+            for candidate in dict.fromkeys((scoped_identity, replay_id)):
+                replay_previous = self._db.execute(
+                    "SELECT digest FROM webhook_seen WHERE id=?", (candidate,)
+                ).fetchone()
+                if replay_previous is not None:
+                    if replay_previous[0] != replay_fingerprint:
+                        raise Rejected(409)
+                    return 200
             count = self._db.execute("SELECT count(*) FROM webhook_seen").fetchone()[0]
             if count >= self._max_webhook_replay:
                 raise Rejected(503)
@@ -152,7 +159,7 @@ class SourceRegistry:
             if replay_id is not None:
                 self._db.execute(
                     "INSERT INTO webhook_seen VALUES (?,?,?)",
-                    (replay_id, replay_fingerprint, replay_expires),
+                    (scoped_identity, replay_fingerprint, replay_expires),
                 )
 
         previous = self._db.execute("SELECT digest FROM source_seen WHERE id=?", (event_id,)).fetchone()

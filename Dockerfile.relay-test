@@ -1,9 +1,28 @@
 FROM mcr.microsoft.com/devcontainers/python@sha256:9cd733cb27632a0909cfb3499ae053a346d477d4b042edb7f13f27a41f18c553
+USER root
+ARG TARGETARCH
+COPY tools/authplane-linux-cp314.lock tools/authplane-linux-arm64-cp314.lock /tmp/
+RUN python -c "import sys; assert sys.version_info[:2] == (3, 14), sys.version" \
+    && case "$TARGETARCH" in \
+        amd64) lock=/tmp/authplane-linux-cp314.lock ;; \
+        arm64) lock=/tmp/authplane-linux-arm64-cp314.lock ;; \
+        *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && python -m pip --isolated install --disable-pip-version-check --no-cache-dir \
+        --index-url https://pypi.org/simple --only-binary=:all: --require-hashes \
+        --target /opt/relay-test-deps -r "$lock" \
+    && rm -f /tmp/authplane-linux-cp314.lock /tmp/authplane-linux-arm64-cp314.lock
 WORKDIR /relay
 COPY check.py ./
 COPY event_relay ./event_relay
 COPY tests ./tests
+COPY custom_components ./custom_components
+COPY tools/codex_stop_canary.py tools/manual_session_canary.py ./tools/
+COPY scripts/export-ha-integration.py ./scripts/export-ha-integration.py
+COPY marketplace ./marketplace
+COPY LICENSE ./LICENSE
 COPY ha-addon/run.py ha-addon/edge.py ha-addon/authplane_users.py ha-addon/authplane_clients.py ./ha-addon/
+RUN chown -R vscode:vscode /relay
 USER vscode
-ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/relay/custom_components:/relay/tools:/opt/relay-test-deps
 CMD ["python", "check.py"]

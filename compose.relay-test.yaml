@@ -5,7 +5,6 @@ services:
       context: .
       dockerfile: Dockerfile.relay-test
     network_mode: none
-    read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
     cap_drop: [ALL]
