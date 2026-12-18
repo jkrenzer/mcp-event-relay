@@ -12,11 +12,14 @@ LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO,
           "ERROR": logging.ERROR, "FATAL": logging.ERROR}
 HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 MESSAGE_CATEGORIES = (
+    ("dns_diagnostic", ("control-plane dns resolution failed",)),
     ("authentication", ("auth", "token", "oauth", "login", "credential")),
     ("http", ("http", "request", "response", "handler")),
     ("storage", ("sqlite", "database", "storage", "persist")),
     ("lifecycle", ("server", "startup", "shutdown", "listen", "ready")),
 )
+TUNNEL_COMPONENTS = frozenset({"health", "dispatcher", "controlplane", "mcpclient",
+                               "process", "cloudflared", "harpoon"})
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\Z")
 
 
@@ -52,6 +55,14 @@ def _safe_record(record):
         )
         if bounded:
             safe[key] = value
+    # These are the only additional fields documented by the pinned v0.0.23
+    # troubleshooting output. Do not copy its resolver details or opaque IDs.
+    helper_component = record.get("component")
+    if type(helper_component) is str and helper_component in TUNNEL_COMPONENTS:
+        safe["helper_component"] = helper_component
+    cgo_enabled = record.get("cgo_enabled")
+    if type(cgo_enabled) is bool:
+        safe["cgo_enabled"] = cgo_enabled
     return safe
 
 

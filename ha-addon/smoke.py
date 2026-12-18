@@ -237,7 +237,7 @@ def main():
         assert expected in failed.stderr and b"BEGIN PRIVATE KEY" not in failed.stderr
         assert (b" DEBUG " in failed.stderr) == (level == "debug")
 
-    rejected_pair(b"supply both issuer-private.pem and issuer-public.pem", "notice")
+    rejected_pair(b"supply both issuer-private.pem and issuer-public.pem", "info")
     private_path.write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                                     serialization.NoEncryption()))
     private_path.chmod(0o600)

@@ -41,6 +41,28 @@ class ComponentLogTests(unittest.TestCase):
         self.assertNotIn("raw private helper output", logs)
         self.assertNotIn("x" * 100, logs)
 
+    def test_pinned_tunnel_diagnostics_keep_only_documented_safe_fields(self):
+        records = [
+            {"level": "WARN", "msg": "control-plane DNS resolution failed",
+             "component": "controlplane", "cgo_enabled": False,
+             "resolver": "secret-resolver", "remote_ip": "203.0.113.8",
+             "error": "token=synthetic-secret", "request_id": "opaque-123",
+             "url": "https://example.invalid/path?secret=synthetic-secret"},
+            {"level": "INFO", "msg": "connection established",
+             "component": ["unexpected", "shape"], "cgo_enabled": "false",
+             "action": "secret-action", "reason": "secret-reason"},
+        ]
+        stream = StringIO("\n".join(json.dumps(record) for record in records) + "\n")
+        with self.assertLogs("relay", level="DEBUG") as output:
+            forward_component_logs(stream, "TunnelClient")
+        logs = "\n".join(output.output)
+        self.assertIn('"category":"dns_diagnostic"', logs)
+        self.assertIn('"helper_component":"controlplane"', logs)
+        self.assertIn('"cgo_enabled":false', logs)
+        for value in ("secret-resolver", "203.0.113.8", "synthetic-secret",
+                      "opaque-123", "secret-action", "secret-reason", "resolver"):
+            self.assertNotIn(value, logs)
+
 
 if __name__ == "__main__":
     unittest.main()

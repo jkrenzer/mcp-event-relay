@@ -90,3 +90,85 @@ class CallbackPolicyTests(unittest.TestCase):
                     policy(url, b"{}", {})
         resolve.assert_not_called()
         send.assert_not_called()
+
+    def test_public_dual_stack_prefers_ipv4_and_ipv6_only_is_allowed(self):
+        ipv4 = "93.184.215.14"
+        ipv6 = "2606:4700:4700::1111"
+        send = Mock(return_value=(204, b""))
+        resolve = Mock(return_value=[ipv6, ipv4])
+        callback = CallbackPolicy("https://callback.example.invalid/events",
+                                  resolve=resolve, send=send)
+        callback("https://callback.example.invalid/events", b"{}", {})
+        self.assertEqual(send.call_args.args[1], ipv4)
+
+        resolve.return_value = [ipv6]
+        callback("https://callback.example.invalid/events", b"{}", {})
+        self.assertEqual(send.call_args.args[1], ipv6)
+
+    def test_any_non_global_answer_rejects_the_whole_dual_stack_set(self):
+        send = Mock(return_value=(204, b""))
+        callback = CallbackPolicy(
+            "https://callback.example.invalid/events",
+            resolve=lambda *_args, **_kwargs: ["93.184.215.14", "fd00::1"],
+            send=send,
+        )
+        with self.assertRaises(CallbackFailure) as failure:
+            callback("https://callback.example.invalid/events", b"{}", {})
+        self.assertEqual(failure.exception.reason, "dns_local_address_rejected")
+        send.assert_not_called()
+
+    def test_private_callback_answers_are_rejected_and_warn(self):
+        url = "https://callback.example.invalid/events"
+        for private_answer in ("192.168.10.8", "fd12:3456:789a::8"):
+            send = Mock()
+            denied = CallbackPolicy(url, resolve=lambda *_a, **_k: [private_answer], send=send)
+            with self.subTest(address=private_answer), self.assertLogs("relay", level="WARNING") as warning:
+                with self.assertRaises(CallbackFailure) as failure:
+                    denied(url, b"{}", {})
+            self.assertEqual(failure.exception.reason, "dns_local_address_rejected")
+            self.assertIn("reason=local_address_not_allowed", "\n".join(warning.output))
+            send.assert_not_called()
+
+    def test_nonpublic_special_and_scoped_answers_are_rejected(self):
+        url = "https://callback.example.invalid/events"
+        for address in ("127.0.0.1", "169.254.1.1", "fe80::1", "::1", "224.0.0.1",
+                        "ff0e::1", "::ffff:8.8.8.8", "64:ff9b::808:808",
+                        "2001:4860:4860::8888%eth0", "2001:1::1", "2001:db8::1",
+                        "2002::1", "3fff::1", "100.64.0.1", "192.0.0.9",
+                        "192.0.2.1", "192.88.99.1", "198.18.0.1", "198.51.100.1",
+                        "203.0.113.1", "240.0.0.1"):
+            with self.subTest(address=address):
+                policy = CallbackPolicy(
+                    url, resolve=lambda *_a, address=address, **_k: [address], send=Mock(),
+                )
+                with self.assertLogs("relay", level="WARNING") as warning:
+                    with self.assertRaises(CallbackFailure) as failure:
+                        policy(url, b"{}", {})
+                self.assertEqual(failure.exception.reason, "dns_non_global_address_rejected")
+                self.assertIn("reason=non_public_address_rejected", "\n".join(warning.output))
+
+    def test_debug_dns_answer_counts_do_not_expose_addresses_or_hostnames(self):
+        url = "https://callback.example.invalid/events"
+        policy = CallbackPolicy(
+            url, resolve=lambda *_a, **_k: ["192.168.10.8", "93.184.215.14"],
+            send=Mock(),
+        )
+        with self.assertLogs("relay", level="DEBUG") as output:
+            with self.assertRaises(CallbackFailure):
+                policy(url, b"{}", {})
+        logs = "\n".join(output.output)
+        self.assertIn("ipv4=2 ipv6=0 public=1 local=1 blocked=0", logs)
+        self.assertNotIn("192.168.10.8", logs)
+        self.assertNotIn("93.184.215.14", logs)
+        self.assertNotIn("callback.example.invalid", logs)
+
+    def test_invalid_resolver_text_has_a_distinct_redacted_reason(self):
+        for answer in ("not-an-address", 123, True, "x" * 46):
+            callback = CallbackPolicy(
+                "https://callback.example.invalid/events",
+                resolve=lambda *_args, answer=answer, **_kwargs: [answer],
+                send=Mock(),
+            )
+            with self.subTest(answer_type=type(answer).__name__), self.assertRaises(CallbackFailure) as failure:
+                callback("https://callback.example.invalid/events", b"{}", {})
+            self.assertEqual(failure.exception.reason, "dns_address_invalid")

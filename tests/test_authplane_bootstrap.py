@@ -58,6 +58,22 @@ class AuthPlaneBootstrapTests(unittest.TestCase):
             item.stop()
         self.temporary.cleanup()
 
+    def test_retired_notice_setting_migrates_to_info(self):
+        (self.data_dir / "options.json").write_text(
+            json.dumps({"log_level": "notice"}), encoding="utf-8")
+        config = relay_run.options()
+        self.assertEqual(config["log_level"], "info")
+        self.assertTrue(config["_legacy_notice_migrated"])
+
+    def test_default_log_level_is_info_and_other_unknown_levels_fail(self):
+        (self.data_dir / "options.json").write_text("{}", encoding="utf-8")
+        defaults = relay_run.options()
+        self.assertEqual(defaults["log_level"], "info")
+        (self.data_dir / "options.json").write_text(
+            json.dumps({"log_level": "verbose"}), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "Log level"):
+            relay_run.options()
+
     def test_create_response_parser_accepts_punctuation_ending_secret(self):
         secret = b"S" * 47 + b"."
         client_id, client_secret = relay_run.parse_authplane_client_create(

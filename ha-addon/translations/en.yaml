@@ -1,7 +1,7 @@
 configuration:
   log_level:
     name: Log level
-    description: Notice shows startup and important changes. Debug adds MCP method, rejection reason and sanitized client-hint diagnostics; sensitive user, session and location metadata is not logged.
+    description: Info shows normal startup and important changes. Debug adds MCP method, rejection reason and sanitized client-hint diagnostics; sensitive user, session and location metadata is not logged.
   auth_mode:
     name: Relay authentication
     description: Disabled denies all MCP requests. Bearer requires the private relay-bearer file. OAuth uses bundled AuthPlane and requires its HTTPS issuer, the MCP resource and an authorized subject.

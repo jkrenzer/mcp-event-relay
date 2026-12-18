@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.2.0"
+version: "0.2.1"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -18,7 +18,7 @@ ports_description:
   9001/tcp: Optional private AuthPlane administration
   8766/tcp: Optional Relay edge for a separately configured HTTPS reverse proxy
 options:
-  log_level: notice
+  log_level: info
   auth_mode: disabled
   authplane: false
   authplane_admin_ui: false
@@ -51,7 +51,7 @@ options:
       callback_urls: []
       allowed_events: []
 schema:
-  log_level: list(debug|info|notice|warning|error)
+  log_level: list(debug|info|warning|error)
   auth_mode: list(disabled|bearer|scoped_bearer|oauth)
   authplane: bool
   authplane_admin_ui: bool

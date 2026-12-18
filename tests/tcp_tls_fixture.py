@@ -154,6 +154,32 @@ class LoopbackTests(unittest.TestCase):
                     server.shutdown()
                     worker.join(timeout=3)
 
+            class IPv6TLSServer(TLSServer):
+                address_family = socket.AF_INET6
+
+            try:
+                ipv6_server = IPv6TLSServer(("::1", 0), Handler)
+            except OSError:
+                self.skipTest("IPv6 loopback is unavailable in this test container")
+            with ipv6_server as server:
+                worker = Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    def fixture_dial_ipv6(sock, address):
+                        self.assertEqual(address, "2606:4700:4700::1111")
+                        sock.connect(("::1", server.server_port, 0, 0))
+
+                    with patch("event_relay.private_runtime._dial", fixture_dial_ipv6):
+                        self.assertEqual(
+                            send_https("relay-fixture.invalid", "2606:4700:4700::1111", "/ok",
+                                       b"{}", {}, deadline=monotonic() + 2, max_response=2048),
+                            (204, b""),
+                        )
+                    self.assertEqual(seen[-1], "/ok")
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=3)
+
             with socket.socket() as stalled:
                 stalled.bind(("127.0.0.1", 0))
                 stalled.listen(1)

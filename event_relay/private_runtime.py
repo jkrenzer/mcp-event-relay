@@ -2,14 +2,14 @@
 from contextlib import contextmanager, ExitStack
 from http.client import HTTPException, HTTPSConnection
 from http.server import HTTPServer
-from ipaddress import IPv4Address
+from ipaddress import ip_address
 from queue import Empty, Queue
 import socket
 import ssl
 from threading import Lock, Thread, Timer
 from time import monotonic
 
-from .callback_policy import CallbackFailure, CallbackPolicy
+from .callback_policy import CallbackFailure, CallbackPolicy, is_public_unicast
 from .core import MAX_BODY, Relay
 from .mcp_test import EventEndpoint, handler_for
 
@@ -65,19 +65,21 @@ def _interrupt(sock):
 
 
 def _dial(sock, address):
-    sock.connect((address, 443))
+    endpoint = (address, 443, 0, 0) if sock.family == socket.AF_INET6 else (address, 443)
+    sock.connect(endpoint)
 
 
 def send_https(host, address, target, body, headers, *, deadline, max_response):
     """Use stdlib HTTP and verified TLS over the already checked numeric peer."""
-    peer = IPv4Address(address)
-    if not peer.is_global or peer.is_multicast:
+    peer = ip_address(address)
+    if not is_public_unicast(peer):
         raise OSError("callback address rejected")
     if not 0 <= max_response <= MAX_BODY:
         raise ValueError("invalid response bound")
     context = ssl.create_default_context()
     with ExitStack() as cleanup:
-        raw = cleanup.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        family = socket.AF_INET if peer.version == 4 else socket.AF_INET6
+        raw = cleanup.enter_context(socket.socket(family, socket.SOCK_STREAM))
         raw.settimeout(remaining(deadline))
         try:
             _dial(raw, str(peer))

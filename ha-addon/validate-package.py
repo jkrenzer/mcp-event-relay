@@ -78,8 +78,8 @@ def validate_manifest():
                 assert value == [], key
         elif rule.startswith("match(") and rule.endswith(")"):
             assert value == "" and re.fullmatch(rule[6:-1], value), key
-        elif rule == "list(debug|info|notice|warning|error)":
-            assert value == "notice", key
+        elif rule == "list(debug|info|warning|error)":
+            assert value == "info", key
         elif rule == "list(disabled|bearer|scoped_bearer|oauth)":
             assert value == "disabled", key
         else:

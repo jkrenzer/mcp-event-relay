@@ -37,13 +37,11 @@ AUTH_PORT = 9000
 LIMIT = 16_384
 
 
-NOTICE = 25
-logging.addLevelName(NOTICE, "NOTICE")
-LOG_LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "notice": NOTICE,
+LOG_LEVELS = {"debug": logging.DEBUG, "info": logging.INFO,
               "warning": logging.WARNING, "error": logging.ERROR}
-AUTHPLANE_LOG_LEVELS = {"debug": "debug", "info": "info", "notice": "warn",
+AUTHPLANE_LOG_LEVELS = {"debug": "debug", "info": "info",
                         "warning": "warn", "error": "error"}
-TUNNEL_LOG_LEVELS = {"debug": "debug", "info": "info", "notice": "warn",
+TUNNEL_LOG_LEVELS = {"debug": "debug", "info": "info",
                      "warning": "warn", "error": "warn"}
 LOG = logging.getLogger("relay")
 
@@ -323,7 +321,7 @@ def secret(config, name, *, minimum=32, maximum=256, generate=False):
 
 def options():
     data = json.loads(read_bounded(DATA / "options.json", LIMIT), object_pairs_hook=unique_object)
-    modes = {"log_level": "notice", "auth_mode": "disabled", "authplane": False, "authplane_admin_ui": False, "tunnel": False,
+    modes = {"log_level": "info", "auth_mode": "disabled", "authplane": False, "authplane_admin_ui": False, "tunnel": False,
              "edge_oauth": False, "edge_mcp": False, "resource": "", "issuer": "",
              "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": [],
              "ha_websocket_url": "", "ha_callback_url": "", "bearer_sources": [], "bearer_events": [],
@@ -336,9 +334,14 @@ def options():
         if type(value) is not type(modes[field]):
             raise AppConfigError(f"option {field} has the wrong type for the App schema.")
     config = modes | data
+    legacy_notice = config["log_level"] == "notice"
+    if legacy_notice:
+        config["log_level"] = "info"
     if config["log_level"] not in LOG_LEVELS:
-        raise AppConfigError("Log level: choose debug, info, notice, warning or error.")
+        raise AppConfigError("Log level: choose debug, info, warning or error.")
     structured_settings(config)
+    if legacy_notice:
+        config["_legacy_notice_migrated"] = True
     mode = config["auth_mode"]
     if mode not in ("disabled", "bearer", "scoped_bearer", "oauth"):
         raise ValueError("unknown app authentication mode")
@@ -425,7 +428,7 @@ def prepare_issuer_keys(default_path, private_state):
     if not any(provided):
         message = ("No issuer PEM files supplied. AuthPlane will reuse its stored signing key "
                    "or generate its own if none exists.")
-        LOG.log(NOTICE, message)
+        LOG.info(message)
         return default_path, None
     if not all(provided) or private_file.parent != public_file.parent:
         raise AppConfigError("OAuth signing keys: supply both issuer-private.pem and issuer-public.pem, or remove both.")
@@ -471,7 +474,7 @@ def prepare_issuer_keys(default_path, private_state):
                 raise OSError("stored key material differs from imported pair")
     except (OSError, ValueError):
         raise AppConfigError("OAuth signing keys: could not initialize or verify the protected AuthPlane key store.") from None
-    LOG.log(NOTICE, "Using the supplied issuer signing key pair from protected AuthPlane storage.")
+    LOG.info("Using the supplied issuer signing key pair from protected AuthPlane storage.")
     return destination, public_pem
 
 
@@ -705,7 +708,7 @@ def resolve_introspection_credentials(config, provider_config, env, custom_provi
             raise AppConfigError(
                 "AuthPlane setup: client creation returned an unexpected response; no credential was logged. Check private AuthPlane state."
             ) from None
-        LOG.log(NOTICE, "Created the resource-bound AuthPlane introspection client in protected App configuration.")
+        LOG.info("Created the resource-bound AuthPlane introspection client in protected App configuration.")
     if client["binding_state"] == "active":
         ensure_introspection_binding(config, provider_config, env, client, allow_initial_bind=False)
     else:
@@ -808,7 +811,10 @@ def startup_options():
 
 def run():
     config = startup_options()
+    legacy_notice = config.pop("_legacy_notice_migrated", False)
     configure_logging(config["log_level"])
+    if legacy_notice:
+        LOG.warning("Saved log level 'notice' has been retired; using 'info'. Update the App setting to Info.")
     LOG.debug("Options validated. Authentication mode=%s", config["auth_mode"])
     for option, binary in (("authplane", "/opt/authplane/authserver"),
                            ("tunnel", "/usr/local/bin/tunnel-client")):
@@ -1021,7 +1027,7 @@ def run():
                 children.append(tunnel)
                 cleanup.callback(terminate, tunnel)
                 start_component_log_forwarder(tunnel, "TunnelClient")
-            LOG.log(NOTICE, "Relay app ready on container loopback")
+            LOG.info("Relay app ready on container loopback")
             while all(child.poll() is None for child in children):
                 server.handle_request()
                 if feed is not None:
@@ -1032,7 +1038,7 @@ def run():
 
 
 if __name__ == "__main__":
-    configure_logging("notice")
+    configure_logging("info")
     try:
         run()
     except AppConfigError as exc:

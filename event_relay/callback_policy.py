@@ -1,10 +1,43 @@
 """Canary callback policy. A reviewed resolver and TLS sender must be injected."""
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
+import logging
 import re
 from time import monotonic
 from urllib.parse import urlsplit
 
 from .core import MAX_BODY
+
+LOG = logging.getLogger("relay")
+LOCAL_NETWORKS = tuple(ip_network(value) for value in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+IPV6_GLOBAL_UNICAST = ip_network("2000::/3")
+IPV6_SPECIAL_USE = tuple(ip_network(value) for value in (
+    "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"))
+IPV4_SPECIAL_USE = tuple(ip_network(value) for value in (
+    "0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24",
+    "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "240.0.0.0/4"))
+
+
+def is_private_unicast(ip):
+    local = (ip.version == 4 and any(ip in network for network in LOCAL_NETWORKS[:3])
+             or ip.version == 6 and ip in LOCAL_NETWORKS[3])
+    return local and is_unicast(ip)
+
+
+def is_unicast(ip):
+    return (not ip.is_multicast and not ip.is_loopback and not ip.is_link_local
+            and not ip.is_unspecified and not ip.is_reserved
+            and (ip.version != 6 or (ip.ipv4_mapped is None and ip.scope_id is None)))
+
+
+def is_public_unicast(ip):
+    if not ip.is_global or not is_unicast(ip):
+        return False
+    if ip.version == 4:
+        return not any(ip in network for network in IPV4_SPECIAL_USE)
+    return ip in IPV6_GLOBAL_UNICAST and not any(
+        ip in network for network in IPV6_SPECIAL_USE)
 
 
 class CallbackFailure(OSError):
@@ -119,12 +152,33 @@ class CallbackPolicy:
         if not 1 <= len(answers) <= 16:
             raise CallbackFailure("dns_answer_count_rejected")
         try:
+            if any(type(answer) is not str or len(answer) > 45 or not answer.isascii()
+                   for answer in answers):
+                raise ValueError("invalid resolver address")
             addresses = [ip_address(answer) for answer in answers]
-        except ValueError:
-            raise CallbackFailure("dns_address_rejected") from None
-        # IPv4 only for the first canary. Reject mixed public/private answers.
-        if any(ip.version != 4 or not ip.is_global or ip.is_multicast for ip in addresses):
-            raise CallbackFailure("dns_address_rejected")
+        except (TypeError, ValueError):
+            raise CallbackFailure("dns_address_invalid") from None
+        if LOG.isEnabledFor(logging.DEBUG):
+            counts = {"ipv4": sum(ip.version == 4 for ip in addresses),
+                      "ipv6": sum(ip.version == 6 for ip in addresses),
+                      "public": sum(is_public_unicast(ip) for ip in addresses),
+                      "local": sum(is_private_unicast(ip) for ip in addresses),
+                      "blocked": sum(not is_public_unicast(ip) and not is_private_unicast(ip)
+                                     for ip in addresses)}
+            LOG.debug("[MCP] callback DNS answers: ipv4=%d ipv6=%d public=%d local=%d blocked=%d",
+                      counts["ipv4"], counts["ipv6"], counts["public"], counts["local"], counts["blocked"])
+        local_answers = [ip for ip in addresses if is_private_unicast(ip)]
+        blocked_other = any(not is_public_unicast(ip) and not is_private_unicast(ip)
+                            for ip in addresses)
+        # Reject the entire answer set unless every entry is public unicast.
+        if local_answers or blocked_other:
+            reason = "local_address_not_allowed" if local_answers else "non_public_address_rejected"
+            LOG.warning("[MCP] callback DNS rejected: reason=%s count=%d",
+                        reason, sum(not is_public_unicast(ip) for ip in addresses))
+            if local_answers:
+                raise CallbackFailure("dns_local_address_rejected")
+            raise CallbackFailure("dns_non_global_address_rejected")
+        addresses.sort(key=lambda ip: ip.version != 4)
         if monotonic() >= deadline:
             raise CallbackFailure("dns_timeout")
         try:
