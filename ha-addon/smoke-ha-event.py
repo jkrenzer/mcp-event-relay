@@ -87,10 +87,12 @@ def worker():
     from event_relay.private_runtime import private_runtime as real_private_runtime
     from event_relay.source_ha import HAEventSubscription
 
-    def open_synthetic_ha(url, token, *, allowlist):
-        if url != "ws://homeassistant:8123/api/websocket" or token != HA_TOKEN:
+    def open_synthetic_ha(url, token, *, allowlist, source_name):
+        if (url != "ws://homeassistant:8123/api/websocket" or token != HA_TOKEN
+                or source_name != "homeassistant"):
             raise AssertionError("App did not use configured synthetic HA input")
-        return HAEventSubscription(FixtureHASocket(), token, allowlist=allowlist)
+        return HAEventSubscription(FixtureHASocket(), token, allowlist=allowlist,
+                                   source_name=source_name)
 
     observations = []
 
@@ -156,7 +158,7 @@ def main():
     CONTROL.mkdir(mode=0o777, parents=True, exist_ok=True)
     CONTROL.chmod(0o777)
     config = {
-        "auth_mode": "scoped_bearer", "authplane": False,
+        "log_level": "debug", "auth_mode": "scoped_bearer", "authplane": False,
         "owner": "ha-owner",
         "bearer_grants": [{"owner": "ha-owner", "token": TOKEN,
                             "sources": ["homeassistant"], "events": ["relay.source.v1"]}],
@@ -170,7 +172,7 @@ def main():
     OPTIONS.write_text(json.dumps(config), encoding="utf-8")
     OPTIONS.chmod(0o600)
     child = subprocess.Popen([sys.executable, "/smoke-ha-event.py", "worker"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             stdout=sys.stdout, stderr=sys.stderr)
     try:
         ready = wait_for(lambda: child.poll() is None and _ready())
         if not ready:

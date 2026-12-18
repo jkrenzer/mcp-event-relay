@@ -3,6 +3,7 @@ from time import monotonic
 import unittest
 from unittest.mock import MagicMock, patch
 
+from event_relay.callback_policy import CallbackFailure
 from event_relay.private_runtime import private_runtime, send_https
 
 
@@ -49,7 +50,18 @@ class PrivateRuntimeTests(unittest.TestCase):
               patch("event_relay.private_runtime.socket.socket"),
               patch("event_relay.private_runtime.HTTPSConnection") as factory):
             context.return_value.wrap_socket.side_effect = ssl.SSLCertVerificationError()
-            with self.assertRaises(ssl.SSLCertVerificationError):
+            with self.assertRaises(CallbackFailure) as failure:
                 send_https("callback.example.invalid", "93.184.215.14", "/", b"{}", {},
                            deadline=monotonic() + 2, max_response=16)
+            self.assertEqual(failure.exception.reason, "tls_verification_failed")
             factory.assert_not_called()
+
+    def test_sender_preserves_tcp_connect_timeout_category(self):
+        raw = MagicMock()
+        raw.__enter__.return_value = raw
+        raw.connect.side_effect = TimeoutError()
+        with patch("event_relay.private_runtime.socket.socket", return_value=raw):
+            with self.assertRaises(CallbackFailure) as failure:
+                send_https("callback.example.invalid", "93.184.215.14", "/", b"{}", {},
+                           deadline=monotonic() + 2, max_response=16)
+        self.assertEqual(failure.exception.reason, "connect_timeout")

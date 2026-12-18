@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from event_relay.callback_policy import CallbackPolicy
+from event_relay.callback_policy import CallbackFailure, CallbackPolicy
 
 
 class CallbackPolicyTests(unittest.TestCase):
@@ -33,6 +33,14 @@ class CallbackPolicyTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         with self.assertRaises(ValueError):
             CallbackPolicy("http://callback.example.invalid/events", resolve=resolve, send=send)
+
+    def test_success_status_with_invalid_response_shape_is_not_reported_as_http_status(self):
+        policy = CallbackPolicy("https://callback.example.invalid/events",
+                                resolve=lambda *_args, **_kwargs: ["93.184.215.14"],
+                                send=lambda *_args, **_kwargs: (200, "not-bytes"))
+        with self.assertRaises(CallbackFailure) as failure:
+            policy("https://callback.example.invalid/events", b"{}", {})
+        self.assertEqual(failure.exception.reason, "callback_response_invalid")
 
     def test_multiple_exact_and_path_wildcard_callback_allowlist(self):
         resolve = Mock(return_value=["93.184.215.14"])

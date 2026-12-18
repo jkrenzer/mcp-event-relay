@@ -9,7 +9,7 @@ import ssl
 from threading import Lock, Thread, Timer
 from time import monotonic
 
-from .callback_policy import CallbackPolicy
+from .callback_policy import CallbackFailure, CallbackPolicy
 from .core import MAX_BODY, Relay
 from .mcp_test import EventEndpoint, handler_for
 
@@ -79,7 +79,12 @@ def send_https(host, address, target, body, headers, *, deadline, max_response):
     with ExitStack() as cleanup:
         raw = cleanup.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
         raw.settimeout(remaining(deadline))
-        _dial(raw, str(peer))
+        try:
+            _dial(raw, str(peer))
+        except TimeoutError:
+            raise CallbackFailure("connect_timeout") from None
+        except OSError:
+            raise CallbackFailure("connect_failed") from None
         # Keep a duplicate FD so expiry interrupts TLS handshake, headers and
         # body even after SSL has taken ownership of the original socket.
         interrupt_socket = cleanup.enter_context(raw.dup())
@@ -93,7 +98,12 @@ def send_https(host, address, target, body, headers, *, deadline, max_response):
 
         cleanup.callback(stop_timer)
         raw.settimeout(remaining(deadline))
-        tls = cleanup.enter_context(context.wrap_socket(raw, server_hostname=host))
+        try:
+            tls = cleanup.enter_context(context.wrap_socket(raw, server_hostname=host))
+        except ssl.SSLCertVerificationError:
+            raise CallbackFailure("tls_verification_failed") from None
+        except ssl.SSLError:
+            raise CallbackFailure("tls_handshake_failed") from None
         tls.settimeout(remaining(deadline))
         connection = HTTPSConnection(host, 443, context=context)
         connection.sock = tls
@@ -102,7 +112,8 @@ def send_https(host, address, target, body, headers, *, deadline, max_response):
             connection.request("POST", target, body=body, headers=headers)
             with connection.getresponse() as response:
                 if not 200 <= response.status < 300:
-                    raise OSError("callback status rejected")
+                    reason = "redirect_rejected" if 300 <= response.status < 400 else f"http_status_{response.status // 100}xx"
+                    raise CallbackFailure(reason)
                 if response.length is not None and response.length > max_response:
                     raise OSError("callback response too large")
                 data = response.read(max_response + 1)

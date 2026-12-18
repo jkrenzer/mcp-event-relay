@@ -3,6 +3,7 @@ WORKDIR /relay
 COPY check.py ./
 COPY event_relay ./event_relay
 COPY tests ./tests
+COPY ha-addon/run.py ha-addon/edge.py ha-addon/authplane_users.py ha-addon/authplane_clients.py ./ha-addon/
 USER vscode
 ENV PYTHONDONTWRITEBYTECODE=1
 CMD ["python", "check.py"]

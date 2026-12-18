@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -10,6 +11,7 @@ from typing import Protocol
 
 from .core import NAME, Rejected, valid_owner
 
+LOG = logging.getLogger("relay")
 SECRET_PARTS = {"authorization", "password", "passwd", "secret", "token", "cookie",
                 "credential", "credentials", "apikey", "privatekey"}
 MAX_SOURCE_SEEN = 128
@@ -123,6 +125,8 @@ class SourceRegistry:
         if previous is not None:
             if previous[0] != fingerprint:
                 raise Rejected(409)
+            LOG.debug("[Source] event duplicate suppressed: source=%s type=%s",
+                      source, record.kind)
             return 200
         deliver(result)
         with self._db:
@@ -134,6 +138,7 @@ class SourceRegistry:
                     (count - MAX_SOURCE_SEEN + 1,),
                 )
             self._db.execute("INSERT INTO source_seen VALUES (?,?)", (event_id, fingerprint))
+        LOG.debug("[Source] event accepted: source=%s type=%s", source, record.kind)
         return 202
 
     def ingest(self, owner, name, raw, deliver):

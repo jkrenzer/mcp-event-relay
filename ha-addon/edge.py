@@ -1,6 +1,7 @@
 """Optional fixed-route HTTP edge behind an operator-managed HTTPS proxy."""
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import logging
 import re
 from threading import Thread
 from urllib.parse import urlsplit
@@ -17,6 +18,12 @@ OAUTH_ROUTES = {
 }
 MAX_BODY = 65_536
 MAX_RESPONSE = 262_144
+LOG = logging.getLogger("relay")
+HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+
+def _http_method(value):
+    return value.upper() if type(value) is str and value.upper() in HTTP_METHODS else "OTHER"
 
 
 def routes(config):
@@ -49,6 +56,14 @@ def start_edge(cleanup, config):
         def log_message(self, *_):
             pass
 
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                LOG.debug("[Edge] incoming HTTP request method=%s", _http_method(self.command))
+            else:
+                LOG.debug("[Edge] incoming HTTP request rejected: stage=request_parse")
+            return parsed
+
         def do_GET(self):
             self.forward()
 
@@ -59,10 +74,13 @@ def start_edge(cleanup, config):
             try:
                 url = urlsplit(self.path)
             except ValueError:
+                LOG.debug("[Edge] request rejected: stage=target_parse status=400")
                 self.send_error(400)
                 return
             hosts = self.headers.get_all("Host", [])
             match = targets.get((hosts[0], url.path)) if len(hosts) == 1 else None
+            LOG.debug("[Edge] request routed method=%s route=%s",
+                      _http_method(self.command), match[1] if match else "unmatched")
             if (not match or url.scheme or url.netloc or url.fragment
                     or self.command not in match[2] or len(self.path) > 8192):
                 self.send_error(404)

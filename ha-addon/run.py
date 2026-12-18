@@ -19,6 +19,7 @@ from authplane_clients import ClientSyncError, sync_clients, validate_entries as
 from authplane_users import UserSyncError, sync_users
 from edge import start_edge
 from event_relay.callback_policy import CallbackPolicy
+from event_relay.component_logs import start_component_log_forwarder
 from event_relay.core import NAME, Rejected, load_object, unique_object, valid_owner
 from event_relay.oauth import OAuthResource
 from event_relay.oauth_tunnel_discovery import LOCAL_ORIGIN, METADATA, reviewed_url
@@ -40,11 +41,16 @@ NOTICE = 25
 logging.addLevelName(NOTICE, "NOTICE")
 LOG_LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "notice": NOTICE,
               "warning": logging.WARNING, "error": logging.ERROR}
+AUTHPLANE_LOG_LEVELS = {"debug": "debug", "info": "info", "notice": "warn",
+                        "warning": "warn", "error": "error"}
+TUNNEL_LOG_LEVELS = {"debug": "debug", "info": "info", "notice": "warn",
+                     "warning": "warn", "error": "warn"}
 LOG = logging.getLogger("relay")
 
 
 def configure_logging(level):
-    formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S")
+    formatter = logging.Formatter("%(asctime)sZ %(levelname)s [Relay] %(message)s",
+                                  "%Y-%m-%dT%H:%M:%S")
     formatter.converter = gmtime
     handler = logging.StreamHandler()
     handler.setFormatter(formatter)
@@ -860,6 +866,8 @@ def run():
                 "AUTHPLANE_SIGNING_ALGORITHM": "RS256", "AUTHPLANE_DCR_MODE": "admin_only",
                 "AUTHPLANE_DCR_DEFAULT_TOKEN_EXPIRY": "2m", "AUTHPLANE_CIMD_ENABLED": "false",
                 "AUTHPLANE_TOKEN_EXCHANGE_ENABLED": "false", "AUTHPLANE_XAA_ENABLED": "false",
+                "AUTHPLANE_LOG_LEVEL": AUTHPLANE_LOG_LEVELS[config["log_level"]],
+                "AUTHPLANE_LOG_FORMAT": "json", "AUTHPLANE_LOG_STDOUT": "true",
             }
             provider_command = ["/opt/authplane/authserver"]
             if custom_provider_config:
@@ -868,9 +876,11 @@ def run():
                 env.update(AUTHPLANE_RESOURCE_URI=config["resource"], AUTHPLANE_RESOURCE_SCOPES="relay:events")
             provider = subprocess.Popen(
                 [*provider_command, "serve"],
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1)
             children.append(provider)
             cleanup.callback(terminate, provider)
+            start_component_log_forwarder(provider, "AuthPlane")
             if mode == "oauth" or imported_public is not None:
                 LOG.debug("Checking the bundled AuthPlane loopback JWKS.")
                 issuer_pem = bundled_issuer_pem(provider)
@@ -969,7 +979,9 @@ def run():
             registry = SourceRegistry(DATA / "relay-state" / "relay.sqlite")
             cleanup.callback(registry.close)
             registry.register(owner, source_name, HomeAssistantSource(allowlist=allowed))
-            feed = Feed(lambda: open_ha_subscription(settings["websocket"] or SUPERVISOR_HA_WS, token, allowlist=allowed))
+            feed = Feed(lambda: open_ha_subscription(
+                settings["websocket"] or SUPERVISOR_HA_WS, token,
+                allowlist=allowed, source_name=source_name))
             cleanup.callback(feed.close)
 
             def bind_source(endpoint):
@@ -1001,10 +1013,14 @@ def run():
                     env["MCP_OAUTH_TRUSTED_ORIGINS"] = "\n".join(
                         sorted({"https://" + issuer.netloc, "https://" + resource.netloc}))
                 tunnel = subprocess.Popen(
-                    ["/usr/local/bin/tunnel-client", "run"],
-                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    ["/usr/local/bin/tunnel-client", "run",
+                     f"--log.level={TUNNEL_LOG_LEVELS[config['log_level']]}",
+                     "--log.format=json"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1)
                 children.append(tunnel)
                 cleanup.callback(terminate, tunnel)
+                start_component_log_forwarder(tunnel, "TunnelClient")
             LOG.log(NOTICE, "Relay app ready on container loopback")
             while all(child.poll() is None for child in children):
                 server.handle_request()

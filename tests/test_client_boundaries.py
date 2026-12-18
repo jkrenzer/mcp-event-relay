@@ -58,6 +58,22 @@ class FakeBroker:
 
 
 class ClientBoundaryTests(unittest.TestCase):
+    def test_ha_incoming_event_is_logged_without_payload(self):
+        greeting = [{"type": "auth_required"}, {"type": "auth_ok"},
+                    {"type": "result", "id": 1, "success": True}]
+        event = {"type": "event", "id": 1,
+                 "event": {"event_type": "other_event", "data": {"secret_payload": "private"}}}
+        subscription = HAEventSubscription(
+            FakeWebSocket(greeting + [event]), "synthetic-token",
+            allowlist=HAEventAllowlist(["expected_event"]), source_name="ha-test")
+        with self.assertLogs("relay", level="DEBUG") as output:
+            self.assertIsNone(subscription.read())
+        logs = "\n".join(output.output)
+        self.assertIn("[HomeAssistant] incoming event source=ha-test event_type=other_event", logs)
+        self.assertIn("[HomeAssistant] event filter result source=ha-test event_type=other_event matched=False", logs)
+        self.assertNotIn("private", logs)
+        subscription.close()
+
     def test_ha_auth_subscribe_filter_reconnect_and_unsubscribe(self):
         greeting = [{"type": "auth_required"}, {"type": "auth_ok"},
                     {"type": "result", "id": 1, "success": True}]

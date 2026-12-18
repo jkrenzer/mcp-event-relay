@@ -9,12 +9,14 @@ import re
 import secrets
 import sqlite3
 import time
+from time import monotonic
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlsplit
 
-from .callback_policy import CallbackPolicy
+from .callback_policy import CallbackFailure, CallbackPolicy
 from .core import MAX_BODY, NAME, Rejected, SessionFinished, load_object
 from .oauth import Principal
+from .scoped_bearer import ScopedBearer
 from .sources import redact
 
 VERSION = "2025-03-26"
@@ -38,21 +40,54 @@ def _safe_log_atom(value, *, limit=96):
                    for char in value[:limit]) or "unknown"
 
 
+MCP_METHODS = frozenset({"initialize", "notifications/initialized", "tools/list", "tools/call",
+                         "events/list", "events/subscribe", "events/unsubscribe", "ping"})
+HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+DNS_HOST = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*\Z",
+    re.ASCII,
+)
+OPENAI_EVENTS_HOST = "connectors.api.openai.com"
+OPENAI_EVENTS_PATH = "/webhook/mcp-events/"
+
+
+def _rpc_method(value):
+    return value if type(value) is str and value in MCP_METHODS else "other"
+
+
+def _http_method(value):
+    return value.upper() if type(value) is str and value.upper() in HTTP_METHODS else "OTHER"
+
+
+def _agent_label(value):
+    if type(value) is not str or len(value) > 256:
+        return "other"
+    product = value.split("/", 1)[0].strip().lower()
+    return product if product in ("openai-mcp", "chatgpt") else "other"
+
+
 def _callback_allowlist_hint(url):
-    """Return an exact origin and a candidate directory wildcard, never URL secrets."""
+    """Return a validated origin and only the verified OpenAI events prefix."""
     try:
+        if (type(url) is not str or len(url) > 2048
+                or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in url)):
+            return "unknown", "unknown"
         parsed = urlsplit(url)
         host = parsed.hostname
-        if parsed.scheme != "https" or not host:
+        port = parsed.port
+        if (parsed.scheme != "https" or not host or not host.isascii() or len(host) > 253
+                or parsed.username is not None or parsed.password is not None
+                or port not in (None, 443) or parsed.fragment or not DNS_HOST.fullmatch(host)):
             return "unknown", "unknown"
-        path = parsed.path.rstrip("/")
-        segments = path.split("/")[1:]
-        if segments and all(re.fullmatch(r"[A-Za-z0-9._~-]+", part) for part in segments):
-            parent = segments[:-1]
-            prefix = "/" + "/".join(parent) + "/" if parent else "/"
-        else:
-            prefix = "/"
-        return f"https://{host}", f"https://{host}{prefix}*"
+        host = host.lower()
+        origin = f"https://{host}"
+        if host == OPENAI_EVENTS_HOST and parsed.path.startswith(OPENAI_EVENTS_PATH):
+            tail = parsed.path[len(OPENAI_EVENTS_PATH):]
+            segments = tail.split("/")
+            if tail and all(segment not in ("", ".", "..")
+                            and re.fullmatch(r"[A-Za-z0-9._~-]+", segment) for segment in segments):
+                return origin, origin + OPENAI_EVENTS_PATH + "*"
+        return origin, "<redacted; review callback path privately>"
     except (TypeError, ValueError):
         return "unknown", "unknown"
 
@@ -69,13 +104,11 @@ def _validate_request_meta(params):
 
 
 def _client_hint(meta):
-    """A self-reported OpenAI user-agent hint for debug logs only."""
+    """Reduce untrusted client metadata to a small, non-identifying product label."""
     if type(meta) is not dict:
         return "unknown"
     value = meta.get("openai/userAgent")
-    if type(value) is not str or len(value) > 256:
-        return "unknown"
-    return _safe_log_atom(value)
+    return _agent_label(value)
 
 
 class EventEndpoint:
@@ -182,13 +215,16 @@ class EventEndpoint:
         if method == "tools/call":
             # The hint is self-reported and diagnostic only. Never log subject,
             # session, location or other client metadata.
-            LOG.debug("MCP tool call client hint: user_agent=%s", _client_hint(meta))
+            LOG.debug("[MCP] tool call client hint: user_agent=%s", _client_hint(meta))
+        elif method in ("events/list", "events/subscribe", "events/unsubscribe"):
+            # MCP _meta is client-supplied diagnostic context, never identity or authority.
+            LOG.debug("[MCP] event client hint: method=%s user_agent=%s",
+                      method, _client_hint(meta))
         if method == "initialize":
             client = params.get("clientInfo")
             if type(client) is dict:
-                LOG.debug("MCP initialize client hint: name=%s version=%s",
-                          _safe_log_atom(client.get("name")),
-                          _safe_log_atom(client.get("version")))
+                LOG.debug("[MCP] initialize client hint: name=%s version=%s",
+                          _agent_label(client.get("name")), "omitted")
             return {"protocolVersion": VERSION, "capabilities": {"events": {}, "tools": {}},
                     "serverInfo": {"name": "relay-synthetic", "version": "0.1.0"}}
         if method == "tools/list":
@@ -232,11 +268,11 @@ class EventEndpoint:
                 or type(delivery) is not dict
                 or set(delivery) != ({"mode", "url", "secret"} if subscribe else {"mode", "url"})
                 or delivery["mode"] != "webhook" or type(delivery["url"]) is not str):
-            raise Rejected(-32602)
+            raise Rejected(-32602, reason="invalid_subscription_params")
         url, source = delivery["url"], args["source"]
         event_name = params["name"]
         if principal is not None and not principal.allows(event_name, source):
-            raise Rejected(-32001)
+            raise Rejected(-32001, reason="subscription_scope_denied")
         try:
             parsed = urlsplit(url)
             port = parsed.port
@@ -252,7 +288,7 @@ class EventEndpoint:
             return {}
         if self._callback_policy is None or not self._callback_policy.is_allowed(url):
             origin, candidate = _callback_allowlist_hint(url)
-            LOG.warning("MCP callback rejected: event=%s source=%s reason=callback_not_allowlisted "
+            LOG.debug("[MCP] callback rejected: event=%s source=%s reason=callback_not_allowlisted "
                         "origin=%s candidate_allowlist=%s; add an exact URL or review the path wildcard",
                         event_name, source, origin, candidate)
             raise Rejected(-32015, reason="callback_not_allowlisted")
@@ -260,7 +296,7 @@ class EventEndpoint:
             raise Rejected(-32015, reason="callback_transport_disabled")
         ttl = params.get("ttlMs")
         if ttl is not None and (type(ttl) is not int or ttl < 1000):
-            raise Rejected(-32602)
+            raise Rejected(-32602, reason="invalid_subscription_ttl")
         secret = delivery["secret"]
         try:
             if type(secret) is not str or not secret.startswith("whsec_"):
@@ -269,7 +305,7 @@ class EventEndpoint:
             if not 24 <= len(key) <= 64:
                 raise ValueError()
         except (ValueError, binascii.Error):
-            raise Rejected(-32602) from None
+            raise Rejected(-32602, reason="invalid_callback_secret") from None
         now = int(time.time())
         with self.db:
             self.db.execute("DELETE FROM delivered WHERE subscription IN "
@@ -285,21 +321,36 @@ class EventEndpoint:
             try:
                 status, response = self.post(url, key, sid, "verify_" + secrets.token_hex(16),
                                              {"type": "verification", "challenge": challenge})
-                echo = load_object(response).get("challenge")
-                if (not 200 <= status < 300 or type(echo) is not str or not echo.isascii()
+                if not 200 <= status < 300:
+                    category = "redirect_rejected" if 300 <= status < 400 else f"http_status_{status // 100}xx"
+                    raise CallbackFailure(category)
+                try:
+                    echo = load_object(response).get("challenge")
+                except Rejected:
+                    raise CallbackFailure("challenge_response_invalid") from None
+                if (type(echo) is not str or not echo.isascii()
                         or not hmac.compare_digest(echo, challenge)):
-                    raise OSError("challenge mismatch")
+                    raise CallbackFailure("challenge_mismatch")
             except TimeoutError:
+                LOG.debug("[MCP] callback verification failed: event=%s source=%s stage=challenge reason=callback_timeout",
+                            event_name, source)
                 raise Rejected(-32015, reason="timeout") from None
+            except CallbackFailure as exc:
+                LOG.debug("[MCP] callback verification failed: event=%s source=%s stage=challenge reason=%s",
+                            event_name, source, exc.reason)
+                reason = "timeout" if exc.reason in ("dns_timeout", "callback_timeout", "connect_timeout") else "challenge_failed"
+                raise Rejected(-32015, reason=reason) from None
             except (OSError, Rejected):
+                LOG.debug("[MCP] callback verification failed: event=%s source=%s stage=challenge reason=callback_transport_failed",
+                            event_name, source)
                 raise Rejected(-32015, reason="challenge_failed") from None
         expires = int(time.time()) + min(300, ttl // 1000 if ttl is not None else 300)
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO subscriptions "
                             "(id,source,url,secret,expires,owner,kind) VALUES (?,?,?,?,?,?,?)",
                             (sid, source, url, key, expires, owner, event_name))
-        auth_kind = "oauth" if principal is not None else "bearer"
-        LOG.debug("MCP event subscription stored: event=%s source=%s auth=%s origin=%s",
+        auth_kind = "bearer" if isinstance(self.oauth, ScopedBearer) or self.oauth is None else "oauth"
+        LOG.debug("[MCP] event subscription stored: event=%s source=%s auth=%s origin=%s",
                   event_name, source, auth_kind, _callback_allowlist_hint(url)[0])
         return {"id": sid, "refreshBefore": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)),
                 "cursor": None, "truncated": False}
@@ -363,6 +414,23 @@ def handler_for(endpoint):
         def log_message(self, *_):
             pass
 
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                try:
+                    path = urlsplit(self.path).path
+                except ValueError:
+                    path = ""
+                metadata_path = endpoint.oauth.metadata_path if endpoint.oauth is not None else None
+                route = "mcp" if path == "/mcp" else (
+                    "resource_metadata" if metadata_path is not None and path == metadata_path else "other"
+                )
+                LOG.debug("[MCP] incoming HTTP request method=%s route=%s",
+                          _http_method(self.command), route)
+            else:
+                LOG.debug("[MCP] incoming HTTP request rejected: stage=request_parse")
+            return parsed
+
         def respond(self, status, value=None, *, challenge=None):
             body = b"" if value is None else json.dumps(value).encode()
             self.send_response(status)
@@ -373,6 +441,10 @@ def handler_for(endpoint):
             self.end_headers()
             self.wfile.write(body)
 
+        def reject_http(self, status, stage):
+            LOG.debug("[MCP] HTTP request rejected: stage=%s status=%s", stage, status)
+            return self.respond(status)
+
         def do_GET(self):
             if endpoint.oauth is not None and self.path == endpoint.oauth.metadata_path:
                 return self.respond(200, endpoint.oauth.metadata())
@@ -380,9 +452,10 @@ def handler_for(endpoint):
 
         def do_POST(self):
             if self.path != "/mcp":
-                return self.respond(404)
+                return self.reject_http(404, "endpoint_path")
+            request_started = monotonic()
             if self.headers.get("Origin") is not None:
-                return self.respond(403)
+                return self.reject_http(403, "origin_header")
             auth = self.headers.get_all("Authorization", [])
             principal = None
             if endpoint.oauth is not None:
@@ -390,25 +463,27 @@ def handler_for(endpoint):
                     principal = endpoint.oauth.authenticate(auth)
                 except Rejected as exc:
                     challenge = endpoint.oauth.challenge(exc.status) if exc.status in (401, 403) else None
+                    LOG.debug("[MCP] HTTP request rejected: stage=authentication status=%s", exc.status)
                     return self.respond(exc.status, challenge=challenge)
             elif (len(auth) != 1 or not auth[0].isascii()
                     or not hmac.compare_digest(auth[0].encode(), b"Bearer " + endpoint.token)):
-                return self.respond(401)
+                return self.reject_http(401, "authentication")
             lengths = self.headers.get_all("Content-Length", [])
             if (self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1
                     or len(lengths[0]) > 5 or not lengths[0].isascii() or not lengths[0].isdigit()):
-                return self.respond(400)
+                return self.reject_http(400, "content_length")
             size = int(lengths[0])
             if size > MAX_BODY:
-                return self.respond(413)
+                return self.reject_http(413, "request_size")
             if self.headers.get_content_type() != "application/json":
-                return self.respond(415)
+                return self.reject_http(415, "content_type")
             request_id = None
             method = None
+            rpc_outcome = "success"
             try:
                 raw = self.rfile.read(size)
                 if len(raw) != size:
-                    return self.respond(400)
+                    return self.reject_http(400, "request_body")
                 request = load_object(raw)
                 request_id = request.get("id")
                 method, params = request.get("method"), request.get("params", {})
@@ -417,19 +492,33 @@ def handler_for(endpoint):
                     request_id = None
                     raise Rejected(-32600)
                 if request_id is None and method == "notifications/initialized":
+                    LOG.debug("[MCP] request received: method=notifications/initialized outcome=accepted")
                     return self.respond(202)
                 if request_id is None:
                     raise Rejected(-32600)
+                accept_values = [value.lower() for value in self.headers.get_all("Accept", [])]
+                accept_json = any("application/json" in value for value in accept_values)
+                accept_sse = any("text/event-stream" in value for value in accept_values)
+                protocol = self.headers.get("MCP-Protocol-Version")
+                protocol_bucket = "missing" if protocol is None else (
+                    VERSION if protocol == VERSION else "other")
+                LOG.debug("[MCP] request received: method=%s accept_json=%s accept_event_stream=%s protocol_header=%s",
+                          _rpc_method(method), accept_json, accept_sse, protocol_bucket)
                 result = endpoint.dispatch(method, params, principal, authenticated=True)
                 reply = {"result": result}
             except Rejected as exc:
+                rpc_outcome = "error"
                 code = exc.status if exc.status < 0 else -32700
-                LOG.debug("MCP request rejected: method=%s code=%s reason=%s",
-                          _safe_log_atom(method), code,
+                LOG.debug("[MCP] request rejected: method=%s code=%s reason=%s",
+                          _rpc_method(method), code,
                           _safe_log_atom(exc.reason) if exc.reason is not None else "unspecified")
                 error = {"code": code, "message": "Request rejected"}
                 if exc.reason is not None:
                     error["data"] = {"reason": exc.reason}
                 reply = {"error": error}
-            return self.respond(200, {"jsonrpc": "2.0", "id": request_id, **reply})
+            response = self.respond(200, {"jsonrpc": "2.0", "id": request_id, **reply})
+            elapsed_ms = max(0, int((monotonic() - request_started) * 1000))
+            LOG.debug("[MCP] request completed: method=%s outcome=%s http_status=200 duration_ms=%s",
+                      _rpc_method(method), rpc_outcome, elapsed_ms)
+            return response
     return Handler

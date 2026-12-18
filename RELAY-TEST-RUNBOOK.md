@@ -997,3 +997,81 @@ docker --context desktop-linux run --rm --pull=never --platform linux/arm64 --ne
 ```
 
 These are synthetic local container checks. They do not prove live ChatGPT tool calls, remote event subscriptions, a live HA WebSocket, public callback delivery, or a Radius wake. The 0.1.11 release remains on `relay-app-test`; 0.1.12 is the next test-branch candidate. `main` was not changed.
+
+### Post-allowlist MCP subscription diagnostics (local candidate)
+
+The OpenAI MCP Events contract requires `events/list`, `events/subscribe` and `events/unsubscribe` on the authenticated endpoint, a `whsec_` secret decoding to 24–64 bytes, and a signed one-use challenge that receives a 2xx response echoing the challenge before the subscription is stored. The Relay implements that flow and returns `id`, finite `refreshBefore`, `cursor: null` and `truncated: false`. Its local 300-second expiry cap is an allowed finite grant. The URL allowlist retains exact-host, canonical-path and public-address/TLS checks; redirects and private destinations remain blocked. See [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events).
+
+The sanitized callback-origin hint from the owner’s live report identified `https://connectors.api.openai.com/webhook/mcp-events/*`. A focused local test now confirms that this exact-host prefix matches a child callback path, including a per-subscription query, and rejects the bare directory path. It makes no DNS or network request. This supports the conclusion that the prefix entry is syntactically capable of allowing the reported callback shape; it does not prove that the live URL was identical, that the running app loaded the setting, or that callback verification succeeded. The prefix is not enabled by default and is not added automatically.
+
+The reported first attempt failed with `callback_not_allowlisted`. After the prefix was added and the app restarted, the retry produced a generic ChatGPT task-service error without another allowlist rejection. A later sanitized observation returned `-32603` after roughly two minutes; the only fresh Relay log was an initialize client hint. Version 0.1.12 did not log successful method receipt/completion, so this evidence cannot establish whether `tools/list`, `events/list` or `events/subscribe` reached Relay after initialize. The absence of a task entry is not enough to distinguish a request the platform never sent from a later protocol, grant, callback, or timeout failure. No live subscription was saved; no HA event was enabled or fired. **Root cause remains unconfirmed.**
+
+The local candidate adds bounded, secret-free diagnostics at the HTTP/MCP boundary: received method, JSON/SSE Accept booleans, protocol-version header bucket (`missing`, supported version, or `other`), successful HTTP status and elapsed time. It logs the sanitized, self-reported `openai/userAgent` for event methods too, for one-time Debug troubleshooting only; it is not stored, verified or used for authorization. Callback challenge failures now distinguish DNS timeout/failure/address rejection, TCP connect failure, TLS certificate or handshake failure, redirect, HTTP status class, malformed echo and challenge mismatch. It never logs the callback ID/path, query, signing secret, challenge, response body, raw exception text or Authorization header. Standard MCP errors remain categorized (`timeout` or `challenge_failed`). The implementation still fails closed and uses the existing callback policy.
+
+The follow-up Debug pass adds an `[MCP] incoming HTTP request` line as soon as a syntactically valid HTTP request is parsed, before routing or authentication; parser failures get a fixed `request_parse` marker. It records only a known HTTP method or `OTHER` and a route bucket (`mcp`, `resource_metadata`, or `other`), so rejected authentication, unsupported methods and pre-MCP failures can be distinguished from requests that never reached this listener. MCP method names and client hints are reduced to known standard methods and fixed product labels. Incoming HA event frames are logged before matching, including frames encountered during subscribe/unsubscribe handshakes; malformed and oversized frames receive fixed stage markers. Filter results have a separate marker. Each MQTT message logs the bounded topic, byte count, retained/QoS flags and queue result; retained messages filtered before delivery receive their own marker. Accepted and duplicate-suppressed envelopes are marked `[Source]`. No event payload, arbitrary callback path/identifier, client metadata string or HTTP header is logged.
+
+The app also starts the pinned AuthPlane and tunnel client at the nearest configured upstream log level (`notice` maps to their supported warning level). Their structured JSON records are selectively forwarded with `[AuthPlane]` and `[TunnelClient]` markers. Free-form helper message text and arbitrary string fields are omitted; Relay emits only a fixed message category, validated timestamp, known HTTP method, and bounded numeric status/duration fields. Malformed, unstructured, oversized, or invalid-number records are dropped without stopping the pipe-drain thread. Raw helper stderr is not exposed. AuthPlane's documented levels are debug/info/warn/error; tunnel-client's are debug/info/warn. The Error setting therefore cannot show tunnel-client warnings. This forwards activated levels and safe structured context, but not every upstream message's original text. Keep Debug temporary and review sanitized output before sharing.
+
+Focused local validation on Python 3.13.14:
+
+- `.venv/Scripts/python.exe check.py`: **79 tests passed** on Python 3.13.14, including parsed HTTP arrival before authentication, GET/unsupported-route visibility, helper-log redaction, HA/MQTT event arrival metadata, the exact observed callback prefix, and TLS-verification error categorization.
+- `python -m compileall -q event_relay ha-addon/run.py ha-addon/edge.py ha-addon/relay-src tests`: passed. `git diff --check`: passed. Runtime module copies under `ha-addon/relay-src/` match their `event_relay/` sources by SHA-256.
+- The tests use synthetic callback data and an injected recording transport. They do not test OpenAI’s live callback, public DNS/TLS, or a live ChatGPT subscription.
+- The current source change is local and uncommitted on `relay-app-test`; no app was restarted, built, pushed, or changed in HA as part of this diagnostic pass.
+
+For the next owner-run attempt, temporarily set the App log level to **Debug** and leave HA event listening off. Refresh tools/events, then make one subscription attempt. Share only the method receipt/completion entries and any sanitized reason field. Interpret the last entries as follows: no `events/subscribe` receipt means Relay did not dispatch that method; check for an earlier HTTP-stage rejection such as authentication, content type or request size. A subscribe rejection reason identifies parameter/scope/allowlist validation; a callback verification warning identifies DNS/TLS/connect/status/challenge stage; a stored-subscription line confirms the server-side subscription only. Confirm successful creation in ChatGPT separately, then restore **Notice**. Do not copy callback URLs, task IDs, bearer/OAuth tokens, or signing secrets into logs or chat. Once OAuth-only subscription works, keep the same test order: enable the HA input, fire one allowed test event, verify one receipt, unsubscribe, and confirm silence. Do not claim a live wake until those separate checks pass.
+
+Local implementation/docs touched after 0.1.12: `event_relay/callback_policy.py`, `event_relay/private_runtime.py`, `event_relay/mcp_test.py`, `event_relay/component_logs.py`, the synchronized runtime modules under `ha-addon/relay-src/`, `ha-addon/run.py`, `ha-addon/edge.py`, source adapters, focused tests and `ha-addon/DOCS.md`. Source-mirror hashes must match. The full App package validator could not run in the earlier environment because PyYAML was unavailable (`ModuleNotFoundError: yaml`); no package dependency was installed. Release review, ARM64 build and push remain separate steps.
+
+### 0.2.0 ARM64 diagnostics candidate
+
+The next test-branch release candidate is **0.2.0**. It keeps HA listening, AuthPlane, reverse-proxy routes, tunnel, and host port mappings off by default. It adds Debug-only, payload-free request/event diagnostics and bounded forwarding of structured AuthPlane and tunnel-client logs. HTTP arrival and parse failures, MCP method receipt/completion/rejection stage, callback verification failure category, HA event receipt/filter outcome, and MQTT message queue/filter result have distinct fixed markers. Client hints are reduced to fixed product labels. No request body, event payload, authorization header, callback identifier/query/signing secret or raw helper message is logged. Helper severities and validated, bounded structured fields are prefixed `[AuthPlane]` or `[TunnelClient]`; unstructured and oversized helper records are omitted. Debug is temporary troubleshooting output; restore Notice after a test.
+
+Build the ARM64 App image from the same Dockerfile Supervisor uses. The exact pinned base and dependency/artifact layers were already cached; the build ran with `--pull=false` and did not download packages:
+
+```powershell
+Set-Location ha-addon
+docker buildx build --platform linux/arm64 --pull=false --load `
+  --tag event-relay-ha-local:0.2.0-arm64-smoke --file Dockerfile .
+```
+
+The final candidate image was `linux/arm64`, **362,425,995 bytes**. BuildKit manifest-list digest: `sha256:ec2119ff3925b9772595484f6993ede3333926b17d4561e0f0b0a16995ed17e3`; image config digest: `sha256:80c40ef8164364ec36eb256b6f3c10cfd6ccac60dcfdd72234b6acb15121c8bf`. These identify the local test build, not a published image.
+
+The isolated regression profile passed **84/84 tests** on Python 3.14.10. The optional loopback TCP/TLS fixture passed **2/2** in the same no-network test image, including trusted CA/hostname validation, rejection checks, redirect and response bounds, and I/O deadlines. Its test now asserts the stable `tls_verification_failed` category exposed by Relay rather than a raw SSL library exception:
+
+```powershell
+Set-Location <repository-root>
+docker compose -f compose.relay-test.yaml --profile synthetic run --build --rm --no-deps relay
+docker compose -p event-relay-test -f compose.relay-test.yaml --profile synthetic run --rm --build --no-deps relay sh -ec 'command -v openssl; python --version; python -m unittest discover -s tests -p tcp_tls_fixture.py -v'
+```
+
+The full app smoke passed in the final ARM64 candidate: default-deny startup, AuthPlane key/JWKS behavior, signing-key checks, users and public OAuth client lifecycle, private introspection provisioning, Bearer grants, and fail-closed incomplete OAuth. It ran with `--network none`, read-only root, temporary `/data` and `/config`, no published ports, and `--rm`:
+
+```powershell
+Set-Location ha-addon
+$smoke = (Resolve-Path 'smoke.py').Path
+docker run --rm --pull=never --platform linux/arm64 --network none --read-only `
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID `
+  --cap-add KILL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges `
+  --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /config:rw,nosuid,nodev,size=16m,mode=1777 `
+  --mount "type=bind,source=$smoke,target=/smoke.py,readonly" `
+  --entrypoint /usr/bin/timeout event-relay-ha-local:0.2.0-arm64-smoke 180s python /smoke.py
+```
+
+The separate packaged HA source smoke also passed with Debug enabled: synthetic HA WebSocket authentication, exact event subscription/filter, authenticated MCP discovery/subscription, signed callback challenge and delivery, unsubscribe, and post-unsubscribe silence. It uses only an in-process fake HA peer and a recording callback transport; there is no external connection:
+
+```powershell
+$smoke = (Resolve-Path 'smoke-ha-event.py').Path
+docker run --rm --pull=never --platform linux/arm64 --network none --read-only `
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID `
+  --cap-add KILL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges `
+  --tmpfs /tmp:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /data:rw,nosuid,nodev,size=16m,mode=1777 `
+  --tmpfs /config:rw,nosuid,nodev,size=16m,mode=1777 `
+  --mount "type=bind,source=$smoke,target=/smoke-ha-event.py,readonly" `
+  --entrypoint /usr/bin/timeout event-relay-ha-local:0.2.0-arm64-smoke 60s python /smoke-ha-event.py
+```
+
+Runtime sources under `event_relay/` and `ha-addon/relay-src/` match by SHA-256. The pinned tunnel-client binary's offline `run --help` confirms it supports the configured `--log.level` and `--log.format` flags; no tunnel process was started. The Supervisor App manifest version is 0.2.0 and keeps its existing field schema; no live Home Assistant instance or ChatGPT connection was changed or tested. The actual Supervisor install/update remains an owner-run step. `ha-addon/validate-package.py` is still not verified in this environment because its separate PyYAML development dependency is unavailable; the manifest's only change here is the version string, and the final App Dockerfile build and packaged smokes passed. Serena could not be connected through this session: no Serena MCP tool is registered, and its pinned package was not present in the offline `uvx` cache. The suggested remote development computer likewise has no remote-control tool exposed here; verification used the local isolated ARM64 Docker runtime instead.

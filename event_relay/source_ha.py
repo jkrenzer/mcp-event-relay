@@ -2,6 +2,7 @@
 from collections import deque
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from time import monotonic
@@ -9,6 +10,15 @@ from typing import Protocol
 
 from .core import Rejected, load_object
 from .sources import SourceRecord
+
+LOG = logging.getLogger("relay")
+
+
+def _log_atom(value, *, limit=64):
+    if type(value) is not str:
+        return "unknown"
+    return "".join(char if char.isascii() and (char.isalnum() or char in "._-") else "?"
+                   for char in value[:limit]) or "unknown"
 
 
 class WebSocketPort(Protocol):
@@ -41,10 +51,12 @@ class HAEventAllowlist:
 class HAEventSubscription:
     """Read-only HA application handshake over an injected WebSocket port."""
 
-    def __init__(self, socket: WebSocketPort, token: str, *, allowlist=None):
+    def __init__(self, socket: WebSocketPort, token: str, *, allowlist=None,
+                 source_name="homeassistant"):
         self._socket = socket
         self._closed = False
         self._allowlist = allowlist if allowlist is not None else HAEventAllowlist(["state_changed"])
+        self._source_name = _log_atom(source_name)
         self._subscriptions = dict(enumerate(self._allowlist.subscriptions(), start=1))
         self._pending = deque()
         if not self._subscriptions:
@@ -81,13 +93,28 @@ class HAEventSubscription:
             if timeout <= 0:
                 raise TimeoutError("Home Assistant handshake deadline exceeded")
         frame = self._socket.recv(timeout=timeout)
-        if type(frame) is not str or len(frame) > 2048:
+        if type(frame) is not str:
+            LOG.debug("[HomeAssistant] incoming frame rejected: stage=frame_type")
+            raise Rejected(413)
+        if len(frame) > 2048:
+            LOG.debug("[HomeAssistant] incoming frame rejected: stage=frame_size")
             raise Rejected(413)
         try:
             raw = frame.encode("utf-8")
         except UnicodeError:
+            LOG.debug("[HomeAssistant] incoming frame rejected: stage=utf8")
             raise Rejected(400) from None
-        return load_object(raw), raw
+        try:
+            parsed = load_object(raw)
+        except Rejected as exc:
+            LOG.debug("[HomeAssistant] incoming frame rejected: stage=json status=%s", exc.status)
+            raise
+        if parsed.get("type") == "event":
+            event = parsed.get("event")
+            event_type = event.get("event_type") if type(event) is dict else None
+            LOG.debug("[HomeAssistant] incoming event source=%s event_type=%s",
+                      self._source_name, _log_atom(event_type))
+        return parsed, raw
 
     def _expect_result(self, message_id, deadline):
         for _ in range(17):
@@ -103,14 +130,22 @@ class HAEventSubscription:
         raise Rejected(403)
 
     def _matches_frame(self, frame):
-        if (frame.get("type") != "event" or type(frame.get("id")) is not int
-                or frame["id"] not in self._subscriptions):
+        if frame.get("type") != "event":
             return False
-        if type(frame.get("event")) is not dict:
+        event = frame.get("event")
+        event_type = event.get("event_type") if type(event) is dict else None
+        has_subscription = (type(frame.get("id")) is int
+                            and frame["id"] in self._subscriptions)
+        expected = self._subscriptions.get(frame.get("id")) if has_subscription else None
+        subscription_match = has_subscription and (expected is None or expected == event_type)
+        allowed = self._allowlist.matches(event_type)
+        matched = type(event) is dict and subscription_match and allowed
+        if LOG.isEnabledFor(logging.DEBUG):
+            LOG.debug("[HomeAssistant] event filter result source=%s event_type=%s matched=%s",
+                      self._source_name, _log_atom(event_type), matched)
+        if has_subscription and type(event) is not dict:
             raise Rejected(400)
-        event_type = frame["event"].get("event_type")
-        expected = self._subscriptions[frame["id"]]
-        return (expected is None or expected == event_type) and self._allowlist.matches(event_type)
+        return matched
 
     def read(self):
         if self._closed:

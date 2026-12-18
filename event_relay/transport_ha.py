@@ -59,7 +59,7 @@ def validate_ha_url(approved_url):
 
 
 def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None, closed_error=None,
-                         allowlist=None):
+                         allowlist=None, source_name="homeassistant"):
     """Use Supervisor DNS or one explicitly approved WSS endpoint."""
     url = validate_ha_url(approved_url)
     if (type(token) is not str or not 1 <= len(token) <= 1024
@@ -76,4 +76,4 @@ def open_ha_subscription(approved_url, token, *, tls_context=None, connect=None,
     port = _WebSocketPort(connect(approved_url, **tls, proxy=None, compression=None,
                                  open_timeout=2, close_timeout=1, max_size=MAX_BODY,
                                  max_queue=4), closed_error or EOFError)
-    return HAEventSubscription(port, token, allowlist=allowlist)
+    return HAEventSubscription(port, token, allowlist=allowlist, source_name=source_name)

@@ -8,10 +8,25 @@ import unittest
 
 from event_relay.completion import submit_completion
 from event_relay.core import Rejected, Relay
-from event_relay.mcp_test import EventEndpoint, handler_for
+from event_relay.mcp_test import EventEndpoint, _callback_allowlist_hint, handler_for
 
 
 class MCPProfileTests(unittest.TestCase):
+    def test_callback_hint_validates_host_and_only_suggests_known_openai_prefix(self):
+        expected = ("https://connectors.api.openai.com",
+                    "https://connectors.api.openai.com/webhook/mcp-events/*")
+        self.assertEqual(_callback_allowlist_hint(
+            "https://connectors.api.openai.com/webhook/mcp-events/synthetic-id?query=private"), expected)
+        for unsafe in (
+            "https://attacker.example.invalid/webhook/mcp-events/synthetic-id",
+            "https://user@connectors.api.openai.com/webhook/mcp-events/synthetic-id",
+            "https://connectors.api.openai.com:444/webhook/mcp-events/synthetic-id",
+            "https://bad\nhost.example.invalid/webhook/mcp-events/synthetic-id",
+        ):
+            origin, candidate = _callback_allowlist_hint(unsafe)
+            self.assertNotEqual(candidate, expected[1])
+            self.assertNotIn("\n", origin)
+
     def test_openai_request_metadata_is_ignored_and_only_agent_hint_is_logged(self):
         endpoint = EventEndpoint(":memory:", b"a" * 32)
         self.addCleanup(endpoint.db.close)
@@ -23,9 +38,26 @@ class MCPProfileTests(unittest.TestCase):
                                          "_meta": metadata}, authenticated=True)
         self.assertEqual(result["content"][0]["text"], "Event Relay is ready.")
         logs = "\n".join(output.output)
-        self.assertIn("ChatGPT/1.2?Injected? value", logs)
+        self.assertIn("user_agent=chatgpt", logs)
+        self.assertNotIn("Injected", logs)
         for private_value in ("private-city", "private-subject", "private-session"):
             self.assertNotIn(private_value, logs)
+
+    def test_event_metadata_logs_only_sanitized_client_hint(self):
+        endpoint = EventEndpoint(":memory:", b"a" * 32)
+        self.addCleanup(endpoint.db.close)
+        with self.assertLogs("relay", level="DEBUG") as output:
+            events = endpoint.dispatch("events/list", {
+                "_meta": {"openai/userAgent": "ChatGPT events/1.0\nInjected",
+                          "openai/subject": "private-subject",
+                          "openai/session": "private-session"},
+            }, authenticated=True)
+        self.assertEqual(events["events"][0]["name"], "session.finished")
+        logs = "\n".join(output.output)
+        self.assertIn("[MCP] event client hint: method=events/list user_agent=other", logs)
+        self.assertNotIn("Injected", logs)
+        self.assertNotIn("private-subject", logs)
+        self.assertNotIn("private-session", logs)
 
     def test_invalid_or_unbounded_request_metadata_is_rejected(self):
         endpoint = EventEndpoint(":memory:", b"a" * 32)
@@ -38,7 +70,7 @@ class MCPProfileTests(unittest.TestCase):
                 self.assertEqual(rejected.exception.status, -32602)
                 self.assertEqual(rejected.exception.reason, "invalid_request_metadata")
 
-    def test_callback_rejection_logs_only_origin_and_parent_path_wildcard(self):
+    def test_callback_rejection_logs_origin_but_redacts_unrecognized_path(self):
         endpoint = EventEndpoint(":memory:", b"a" * 32,
                                  approved_urls=["https://subscriber.example.invalid/mcp/*"])
         self.addCleanup(endpoint.db.close)
@@ -46,15 +78,132 @@ class MCPProfileTests(unittest.TestCase):
                   "delivery": {"mode": "webhook",
                                "url": "https://subscriber.example.invalid/other/callback-unique?key=private-query",
                                "secret": "whsec_" + base64.b64encode(b"s" * 32).decode()}}
-        with self.assertLogs("relay", level="WARNING") as output:
+        with self.assertLogs("relay", level="DEBUG") as output:
             with self.assertRaises(Rejected) as rejected:
                 endpoint.dispatch("events/subscribe", params, authenticated=True)
         self.assertEqual(rejected.exception.reason, "callback_not_allowlisted")
         logs = "\n".join(output.output)
         self.assertIn("origin=https://subscriber.example.invalid", logs)
-        self.assertIn("candidate_allowlist=https://subscriber.example.invalid/other/*", logs)
+        self.assertIn("candidate_allowlist=<redacted; review callback path privately>", logs)
         for private_value in ("callback-unique", "private-query", params["delivery"]["secret"]):
             self.assertNotIn(private_value, logs)
+
+    def test_observed_openai_callback_prefix_matches_only_child_paths(self):
+        prefix = "https://connectors.api.openai.com/webhook/mcp-events/*"
+        callback_url = "https://connectors.api.openai.com/webhook/mcp-events/synthetic-id"
+        challenge_requests = []
+
+        def mock(url, raw, _headers):
+            self.assertEqual(url, callback_url)
+            request = json.loads(raw)
+            challenge_requests.append(request["challenge"])
+            return 200, json.dumps({"challenge": request["challenge"]}).encode()
+
+        endpoint = EventEndpoint(":memory:", b"a" * 32, approved_urls=[prefix],
+                                 callback_transport=mock)
+        self.addCleanup(endpoint.db.close)
+        secret = "whsec_" + base64.b64encode(b"s" * 32).decode()
+        params = {"name": "session.finished", "arguments": {"source": "homeassistant"},
+                  "delivery": {"mode": "webhook", "url": callback_url, "secret": secret}}
+        result = endpoint.dispatch("events/subscribe", params, authenticated=True)
+        self.assertTrue(result["id"].startswith("sub_"))
+        self.assertEqual(len(challenge_requests), 1)
+
+        bare_directory = params | {"delivery": params["delivery"] | {
+            "url": "https://connectors.api.openai.com/webhook/mcp-events"}}
+        with self.assertRaises(Rejected) as rejected:
+            endpoint.dispatch("events/subscribe", bare_directory, authenticated=True)
+        self.assertEqual(rejected.exception.reason, "callback_not_allowlisted")
+
+    def test_callback_challenge_logs_safe_failure_category(self):
+        callback_url = "https://subscriber.example.invalid/mcp-events/private-id?private=query"
+        secret = "whsec_" + base64.b64encode(b"s" * 32).decode()
+        endpoint = EventEndpoint(":memory:", b"a" * 32,
+                                 approved_urls=["https://subscriber.example.invalid/mcp-events/*"],
+                                 callback_transport=lambda *_: (502, b"private response body"))
+        self.addCleanup(endpoint.db.close)
+        params = {"name": "session.finished", "arguments": {"source": "homeassistant"},
+                  "delivery": {"mode": "webhook", "url": callback_url, "secret": secret}}
+        with self.assertLogs("relay", level="DEBUG") as output:
+            with self.assertRaises(Rejected) as rejected:
+                endpoint.dispatch("events/subscribe", params, authenticated=True)
+        self.assertEqual(rejected.exception.reason, "challenge_failed")
+        logs = "\n".join(output.output)
+        self.assertIn("reason=http_status_5xx", logs)
+        for private_value in ("private-id", "private=query", secret, "private response body"):
+            self.assertNotIn(private_value, logs)
+
+    def test_http_request_logs_method_negotiation_and_completion_without_raw_headers(self):
+        token = b"private-token-" + b"x" * 32
+        endpoint = EventEndpoint(":memory:", token)
+        self.addCleanup(endpoint.db.close)
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list",
+                           "params": {}}).encode()
+        raw = (b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n"
+               b"Content-Type: application/json\r\n"
+               b"Accept: application/json, text/event-stream\r\n"
+               b"Authorization: Bearer " + token +
+               f"\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        handler_type = handler_for(endpoint)
+        handler = handler_type.__new__(handler_type)
+        handler.rfile = BytesIO(raw)
+        handler.wfile = BytesIO()
+        handler.client_address = ("127.0.0.1", 0)
+        with self.assertLogs("relay", level="DEBUG") as output:
+            handler.handle_one_request()
+        logs = "\n".join(output.output)
+        self.assertIn("[MCP] incoming HTTP request method=POST route=mcp", logs)
+        self.assertIn("[MCP] request received: method=tools/list accept_json=True accept_event_stream=True",
+                      logs)
+        self.assertIn("[MCP] request completed: method=tools/list outcome=success http_status=200", logs)
+        self.assertNotIn(token.decode(), logs)
+
+    def test_http_arrival_is_logged_before_authentication_and_for_get(self):
+        endpoint = EventEndpoint(":memory:", b"p" * 32)
+        self.addCleanup(endpoint.db.close)
+
+        def invoke(raw):
+            handler_type = handler_for(endpoint)
+            handler = handler_type.__new__(handler_type)
+            handler.rfile = BytesIO(raw)
+            handler.wfile = BytesIO()
+            handler.client_address = ("127.0.0.1", 0)
+            handler.handle_one_request()
+            return handler.wfile.getvalue()
+
+        bad_auth = (b"POST /mcp HTTP/1.1\r\nHost: local\r\n"
+                    b"Authorization: Bearer private-token\r\n\r\n")
+        get_request = b"GET /mcp?private=query HTTP/1.1\r\nHost: local\r\n\r\n"
+        with self.assertLogs("relay", level="DEBUG") as output:
+            invoke(bad_auth)
+            invoke(get_request)
+        logs = "\n".join(output.output)
+        self.assertIn("[MCP] incoming HTTP request method=POST route=mcp", logs)
+        self.assertIn("[MCP] HTTP request rejected: stage=authentication status=401", logs)
+        self.assertIn("[MCP] incoming HTTP request method=GET route=mcp", logs)
+        self.assertNotIn("private=query", logs)
+        self.assertNotIn("private-token", logs)
+
+    def test_invalid_http_line_and_unknown_method_are_bounded_arrivals(self):
+        endpoint = EventEndpoint(":memory:", b"p" * 32)
+        self.addCleanup(endpoint.db.close)
+
+        def invoke(raw):
+            handler_type = handler_for(endpoint)
+            handler = handler_type.__new__(handler_type)
+            handler.rfile = BytesIO(raw)
+            handler.wfile = BytesIO()
+            handler.client_address = ("127.0.0.1", 0)
+            handler.handle_one_request()
+
+        with self.assertLogs("relay", level="DEBUG") as output:
+            invoke(b"not a valid request line with private-token\r\n\r\n")
+            invoke(b"CUSTOMSECRET /mcp HTTP/1.1\r\nHost: local\r\n\r\n")
+        logs = "\n".join(output.output)
+        self.assertIn("[MCP] incoming HTTP request rejected: stage=request_parse", logs)
+        self.assertIn("[MCP] incoming HTTP request method=OTHER route=mcp", logs)
+        self.assertNotIn("private-token", logs)
+        self.assertNotIn("CUSTOMSECRET", logs)
 
     def test_delivery_ledger_stays_bounded_without_stalling_live_subscription(self):
         url, secret = "https://subscriber.example.invalid/events", b"b" * 32

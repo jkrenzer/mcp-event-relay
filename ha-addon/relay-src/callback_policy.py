@@ -7,6 +7,14 @@ from urllib.parse import urlsplit
 from .core import MAX_BODY
 
 
+class CallbackFailure(OSError):
+    """Safe, stable category for a failed outbound callback stage."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
 class CallbackPolicy:
     """Pass the original TLS hostname and a checked numeric address separately.
 
@@ -102,25 +110,42 @@ class CallbackPolicy:
         host = parsed.hostname
         target = parsed.path + ("?" + parsed.query if parsed.query else "")
         deadline = monotonic() + 2
-        answers = self._resolve(host, deadline=deadline)
+        try:
+            answers = self._resolve(host, deadline=deadline)
+        except TimeoutError:
+            raise CallbackFailure("dns_timeout") from None
+        except OSError:
+            raise CallbackFailure("dns_failure") from None
         if not 1 <= len(answers) <= 16:
-            raise OSError("callback DNS answer count rejected")
+            raise CallbackFailure("dns_answer_count_rejected")
         try:
             addresses = [ip_address(answer) for answer in answers]
         except ValueError:
-            raise OSError("callback address rejected") from None
+            raise CallbackFailure("dns_address_rejected") from None
         # IPv4 only for the first canary. Reject mixed public/private answers.
         if any(ip.version != 4 or not ip.is_global or ip.is_multicast for ip in addresses):
-            raise OSError("callback address rejected")
+            raise CallbackFailure("dns_address_rejected")
         if monotonic() >= deadline:
-            raise TimeoutError("callback resolution deadline exceeded")
-        status, response = self._send(
-            host, str(addresses[0]), target, body, headers,
-            deadline=deadline, max_response=MAX_BODY,
-        )
+            raise CallbackFailure("dns_timeout")
+        try:
+            status, response = self._send(
+                host, str(addresses[0]), target, body, headers,
+                deadline=deadline, max_response=MAX_BODY,
+            )
+        except CallbackFailure:
+            raise
+        except TimeoutError:
+            raise CallbackFailure("callback_timeout") from None
+        except OSError:
+            raise CallbackFailure("callback_transport_failed") from None
         if monotonic() >= deadline:
-            raise TimeoutError("callback deadline exceeded")
-        if (type(status) is not int or not 200 <= status < 300
-                or type(response) is not bytes or len(response) > MAX_BODY):
-            raise OSError("callback response rejected")
+            raise CallbackFailure("callback_timeout")
+        if type(status) is not int or not 100 <= status <= 599:
+            raise CallbackFailure("callback_response_invalid")
+        if 300 <= status < 400:
+            raise CallbackFailure("redirect_rejected")
+        if not 200 <= status < 300:
+            raise CallbackFailure(f"http_status_{status // 100}xx")
+        if type(response) is not bytes or len(response) > MAX_BODY:
+            raise CallbackFailure("callback_response_invalid")
         return status, response

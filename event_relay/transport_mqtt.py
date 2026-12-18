@@ -1,5 +1,6 @@
 """Opt-in Paho MQTT 5 subscriber. One caller owns the network pump."""
 from collections import deque
+import logging
 import re
 import time
 from threading import get_ident
@@ -10,6 +11,14 @@ from .transport_ha import verified_tls
 
 MAX_QUEUE = 8
 MAX_PACKET = 2304
+LOG = logging.getLogger("relay")
+
+
+def _log_topic(value):
+    if type(value) is not str:
+        return "unknown"
+    return "".join(char if char.isascii() and 33 <= ord(char) <= 126 else "?"
+                   for char in value[:128]) or "unknown"
 
 
 class PahoPort:
@@ -56,10 +65,21 @@ class PahoPort:
                 self._failed = True
 
     def _on_message(self, _client, _userdata, message):
+        reason = None
         if not self._ready or message.topic not in self._topics:
+            reason = "unexpected_topic_or_not_ready"
+        elif len(message.payload) > MAX_BODY or len(self._messages) >= MAX_QUEUE or message.qos != 1:
+            reason = "message_limit_or_qos"
+        if LOG.isEnabledFor(logging.DEBUG):
+            payload_size = len(message.payload) if type(message.payload) is bytes else -1
+            LOG.debug("[MQTT] incoming message topic=%s bytes=%s retained=%s qos=%s queued=%s reason=%s",
+                      _log_topic(message.topic), payload_size, bool(message.retain),
+                      message.qos if type(message.qos) is int else "unknown",
+                      reason is None, reason or "none")
+        if reason == "unexpected_topic_or_not_ready":
             self._failed = True
             return
-        if len(message.payload) > MAX_BODY or len(self._messages) >= MAX_QUEUE or message.qos != 1:
+        if reason is not None:
             self._failed = True
             return
         self._messages.append(BrokerMessage(

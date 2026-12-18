@@ -43,10 +43,10 @@ class FakePaho:
                                    [SimpleNamespace(value=self.suback)], None))
         return 0, 7
 
-    def message(self, *, number=11):
+    def message(self, *, number=11, retained=False):
         body = b'{"id":"fixture","timestamp":"2026-12-13T21:00:00Z","payload":{"state":"on"}}'
         self._callbacks.append(lambda: self.on_message(self, None, SimpleNamespace(
-            topic="fixture/state", payload=body, retain=False, qos=1, mid=number)))
+            topic="fixture/state", payload=body, retain=retained, qos=1, mid=number)))
 
     def ack(self, mid, qos):
         self.actions.append(("ack", mid, qos))
@@ -91,6 +91,31 @@ def mqtt_fixture(client, options):
 
 
 class OptionalTransportTests(unittest.TestCase):
+    def test_mqtt_incoming_message_log_excludes_payload(self):
+        client, options = FakePaho(), {}
+        subscription = mqtt_fixture(client, options)
+        client.message()
+        with self.assertLogs("relay", level="DEBUG") as output:
+            message = json.loads(subscription.read())
+        self.assertEqual(message["topic"], "fixture/state")
+        logs = "\n".join(output.output)
+        self.assertIn("[MQTT] incoming message topic=fixture/state bytes=", logs)
+        self.assertNotIn('"state":"on"', logs)
+        subscription.acknowledge()
+        subscription.close()
+
+    def test_retained_mqtt_message_is_logged_as_filtered_not_delivered(self):
+        client, options = FakePaho(), {}
+        subscription = mqtt_fixture(client, options)
+        client.message(retained=True)
+        with self.assertLogs("relay", level="DEBUG") as output:
+            self.assertIsNone(subscription.read())
+        logs = "\n".join(output.output)
+        self.assertIn("queued=True", logs)
+        self.assertIn("[MQTT] message filtered topic=fixture/state reason=retained", logs)
+        self.assertNotIn('"state":"on"', logs)
+        subscription.close()
+
     def test_ha_maps_tls_bounds_and_single_thread_use(self):
         messages = deque([{"type": "auth_required"}, {"type": "auth_ok"},
                           {"id": 1, "type": "result", "success": True},

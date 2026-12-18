@@ -1,11 +1,21 @@
 """Exact-topic MQTT frame source."""
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
 from .core import MAX_BODY, Rejected, load_object
 from .sources import SourceRecord, valid_id
+
+LOG = logging.getLogger("relay")
+
+
+def _safe_topic(value):
+    if type(value) is not str:
+        return "unknown"
+    return "".join(char if char.isascii() and 33 <= ord(char) <= 126 else "?"
+                   for char in value[:128]) or "unknown"
 
 
 def exact_topics(topics):
@@ -68,6 +78,9 @@ class MQTTSubscription:
         if message is None:
             return None
         if message.retained is not False or message.topic not in self._topics:
+            LOG.debug("[MQTT] message filtered topic=%s reason=%s",
+                      _safe_topic(message.topic),
+                      "retained" if message.retained is not False else "unsubscribed_topic")
             if message.acknowledge is not None:
                 message.acknowledge()
             return None

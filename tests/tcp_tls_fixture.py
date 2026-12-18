@@ -13,6 +13,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 
+from event_relay.callback_policy import CallbackFailure
 from event_relay.private_runtime import private_runtime, send_https
 
 
@@ -40,7 +41,8 @@ class LoopbackTests(unittest.TestCase):
                     actual, body = result.result(timeout=3)
                     self.assertEqual(actual, status)
                     if status == 200:
-                        self.assertEqual(json.loads(body)["result"]["capabilities"], {"events": {}})
+                        self.assertEqual(json.loads(body)["result"]["capabilities"],
+                                         {"events": {}, "tools": {}})
 
     def test_direct_https_over_tcp(self):
         with TemporaryDirectory() as directory:
@@ -138,8 +140,9 @@ class LoopbackTests(unittest.TestCase):
                             post(target)
                     for host, context in (("wrong.invalid", trusted),
                                           ("relay-fixture.invalid", untrusted)):
-                        with self.assertRaises(ssl.SSLCertVerificationError):
+                        with self.assertRaises(CallbackFailure) as failure:
                             post("/bad-cert", host, context)
+                        self.assertEqual(failure.exception.reason, "tls_verification_failed")
                     for target in ("/slow-headers", "/slow-body"):
                         started = monotonic()
                         with self.assertRaises(OSError):

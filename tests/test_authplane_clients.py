@@ -124,6 +124,7 @@ class OAuthClientSyncTests(unittest.TestCase):
             "chatgpt-web": {"pending": True, "client_name": display_name,
                             "redirect_uris": self.entry["redirect_uris"]},
         }}), encoding="utf-8")
+        self.path.chmod(0o600)
         self.api.clients[manual_id] = {
             "id": manual_id, "name": display_name, "registration_source": "admin",
             "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"],
