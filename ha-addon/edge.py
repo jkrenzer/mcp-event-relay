@@ -28,6 +28,9 @@ def _http_method(value):
 
 def routes(config):
     result = {}
+    for source in config.get("webhook_inputs", []):
+        path = "/webhooks/" + source["name"]
+        result[("*", path)] = (8765, path, {"POST"})
     if config["edge_oauth"]:
         issuer = reviewed_url(config["issuer"])
         for path, methods in OAUTH_ROUTES.items():
@@ -78,7 +81,7 @@ def start_edge(cleanup, config):
                 self.send_error(400)
                 return
             hosts = self.headers.get_all("Host", [])
-            match = targets.get((hosts[0], url.path)) if len(hosts) == 1 else None
+            match = (targets.get((hosts[0], url.path)) or targets.get(("*", url.path))) if len(hosts) == 1 else None
             LOG.debug("[Edge] request routed method=%s route=%s",
                       _http_method(self.command), match[1] if match else "unmatched")
             if (not match or url.scheme or url.netloc or url.fragment
@@ -99,7 +102,8 @@ def start_edge(cleanup, config):
                 self.send_error(400)
                 return
             headers = {"Host": hosts[0], "X-Forwarded-Proto": "https"}
-            for name in ("Authorization", "Accept", "Content-Type", "Cookie", "Origin", "Referer"):
+            for name in ("Authorization", "Accept", "Content-Type", "Cookie", "Origin", "Referer",
+                         "webhook-id", "webhook-timestamp", "webhook-signature"):
                 values = self.headers.get_all(name, [])
                 if len(values) > 1:
                     self.send_error(400)

@@ -15,6 +15,7 @@ LOG = logging.getLogger("relay")
 SECRET_PARTS = {"authorization", "password", "passwd", "secret", "token", "cookie",
                 "credential", "credentials", "apikey", "privatekey"}
 MAX_SOURCE_SEEN = 128
+MAX_WEBHOOK_REPLAY = 4096
 
 
 def valid_id(value):
@@ -94,11 +95,16 @@ class Source(Protocol):
 class SourceRegistry:
     """Explicit owner-bound registration. One worker owns the registry."""
 
-    def __init__(self, path=":memory:"):
+    def __init__(self, path=":memory:", *, max_webhook_replay=MAX_WEBHOOK_REPLAY):
+        if type(max_webhook_replay) is not int or not 1 <= max_webhook_replay <= MAX_WEBHOOK_REPLAY:
+            raise ValueError("invalid webhook replay capacity")
+        self._max_webhook_replay = max_webhook_replay
         self._sources = {}
         self._db = sqlite3.connect(path)
         self._db.execute("CREATE TABLE IF NOT EXISTS source_seen "
                          "(id TEXT PRIMARY KEY, digest BLOB NOT NULL)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS webhook_seen "
+                         "(id TEXT PRIMARY KEY, digest BLOB NOT NULL, expires_at INTEGER NOT NULL)")
 
     def close(self):
         self._db.close()
@@ -115,16 +121,47 @@ class SourceRegistry:
             raise Rejected(404)
         return source
 
-    def _accept(self, owner, source, record, deliver):
+    def _accept(self, owner, source, record, deliver, *, replay_id=None,
+                replay_digest=None, replay_expires=None, now=None):
         if (owner, source) not in self._sources:
             raise Rejected(404)
         result, body = envelope(owner, source, record)
         event_id = result["id"]
         fingerprint = hashlib.sha256(body).digest()
+        replay_fingerprint = None
+        if replay_id is not None:
+            if (not valid_id(replay_id) or type(replay_digest) is not bytes
+                    or len(replay_digest) != 32 or type(replay_expires) is not int
+                    or type(now) is not int):
+                raise Rejected(400)
+            replay_fingerprint = replay_digest
+            with self._db:
+                self._db.execute("DELETE FROM webhook_seen WHERE expires_at<=?", (now,))
+            replay_previous = self._db.execute(
+                "SELECT digest FROM webhook_seen WHERE id=?", (replay_id,)
+            ).fetchone()
+            if replay_previous is not None:
+                if replay_previous[0] != replay_fingerprint:
+                    raise Rejected(409)
+                return 200
+            count = self._db.execute("SELECT count(*) FROM webhook_seen").fetchone()[0]
+            if count >= self._max_webhook_replay:
+                raise Rejected(503)
+
+        def remember_replay():
+            if replay_id is not None:
+                self._db.execute(
+                    "INSERT INTO webhook_seen VALUES (?,?,?)",
+                    (replay_id, replay_fingerprint, replay_expires),
+                )
+
         previous = self._db.execute("SELECT digest FROM source_seen WHERE id=?", (event_id,)).fetchone()
         if previous is not None:
             if previous[0] != fingerprint:
                 raise Rejected(409)
+            if replay_id is not None:
+                with self._db:
+                    remember_replay()
             LOG.debug("[Source] event duplicate suppressed: source=%s type=%s",
                       source, record.kind)
             return 200
@@ -138,6 +175,7 @@ class SourceRegistry:
                     (count - MAX_SOURCE_SEEN + 1,),
                 )
             self._db.execute("INSERT INTO source_seen VALUES (?,?)", (event_id, fingerprint))
+            remember_replay()
         LOG.debug("[Source] event accepted: source=%s type=%s", source, record.kind)
         return 202
 

@@ -75,10 +75,26 @@ forwarder is provided. Event identifiers and outcomes are data only.
 ## Adapter and tooling gates
 
 The core remains framework-independent. The Home Assistant App provides the
-first packaged lifecycle and HA source adapter. A separate Home Assistant
-custom integration and standalone adapter remain future options. Evaluate
-mcp-webhook-events as a design candidate separately; it is not a runtime
-dependency here.
+private MCP runtime. A separate [Home Assistant event-forwarder integration](https://github.com/jkrenzer/mcp-event-relay-ha-integration)
+is now being developed as an integration-only Marketplace distribution; it
+moves event selection and per-event field projection into Home Assistant while
+the App remains the authenticated Relay receiver. The new repository is a
+distribution target, not a released or installable package yet. See
+[`docs/ha-integration-handoff.md`](docs/ha-integration-handoff.md) for the
+ingress contract, export scope, test evidence, and remaining gates.
+
+Generate a reviewed integration-only local export with:
+
+```text
+python scripts/export-ha-integration.py
+python scripts/export-ha-integration.py --check
+```
+
+The export is allowlisted and excludes the App, credentials, local settings,
+and test evidence. Do not publish it until the source and Marketplace
+prerequisites in the handoff have been independently reviewed. The separate
+integration is not an `mcp-webhook-events` runtime dependency; that remains a
+design candidate only.
 
 A Copilot `agentStop` signal is not proof of success. Verify actual future hook
 semantics, cancellation behavior and payload version against the owning

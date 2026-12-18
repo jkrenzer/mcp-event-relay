@@ -1,5 +1,5 @@
 name: Event Relay
-version: "0.2.1"
+version: "0.2.2"
 slug: event_relay
 description: Private Event Relay with optional AuthPlane and Secure MCP Tunnel
 arch: [amd64, aarch64]
@@ -8,6 +8,8 @@ boot: manual
 init: true
 host_network: false
 ingress: false
+discovery:
+  - event_relay_forwarder
 map:
   - type: app_config
     read_only: false
@@ -42,6 +44,7 @@ options:
   oauth_grants: []
   oauth_users: []
   oauth_clients: []
+  webhook_inputs: []
   inputs:
     - name: homeassistant
       kind: homeassistant-event
@@ -98,6 +101,12 @@ schema:
       enabled: bool
       remove: bool
       redirect_uris: ['str?']
+  webhook_inputs:
+    - name: str
+      owner: str
+      events: [str]
+      secret: password?
+      secret_file: str?
   inputs:
     - name: str
       kind: list(homeassistant-event)

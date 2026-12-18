@@ -142,6 +142,25 @@ configuration:
       redirect_uris:
         name: "Exact redirect URLs"
         description: "Add the exact HTTPS redirect URL shown by ChatGPT. No wildcards or fragments. A redirect change updates this managed client."
+  webhook_inputs:
+    name: Signed webhook source
+    description: Optional bounded ingress for one approved producer. Keep empty until its owner grant, signing key, and private receiving route are ready.
+    fields:
+      name:
+        name: "Relay source name"
+        description: "Stable source ID used by the producer and MCP subscription; for the first canary use radius-canary."
+      owner:
+        name: "Relay owner identity"
+        description: "Existing OAuth subject or scoped-bearer owner with relay.source.v1 permission for this source."
+      events:
+        name: "Accepted event types"
+        description: "Exact producer event types accepted for this source; for the manual canary use coding.agent.turn_stopped."
+      secret:
+        name: "Source signing key"
+        description: "32–64 random printable ASCII characters shared with the approved producer. Keep masked and never paste into chat."
+      secret_file:
+        name: "Source signing key file"
+        description: "Alternative to the inline key; enter only a filename from the App configuration folder, for example radius-canary.key."
   inputs:
     name: Event input modules
     description: Configure one Home Assistant input. Leave the WebSocket URL blank for Supervisor DNS. Set the approved callback, event allowlist and token or token file before enabling.

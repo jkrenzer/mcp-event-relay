@@ -1,5 +1,6 @@
 """Signed webhook source, loaded only when configured."""
 import base64
+import hashlib
 import hmac
 import re
 import time
@@ -43,5 +44,12 @@ class WebhookSource:
     def ingest_webhook(self, registry, owner, source, raw, deliver, **signature_fields):
         if registry._sources.get((owner, source)) is not self:
             raise Rejected(404)
+        timestamp = signature_fields.get("timestamp")
         record = self.verified_record(raw, **signature_fields)
-        return registry._accept(owner, source, record, deliver)
+        return registry._accept(
+            owner, source, record, deliver,
+            replay_id=signature_fields["message_id"],
+            replay_digest=hashlib.sha256(raw).digest(),
+            replay_expires=int(timestamp) + 61,
+            now=int(self._clock()),
+        )

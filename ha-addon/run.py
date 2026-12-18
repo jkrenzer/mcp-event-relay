@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import gmtime, monotonic, sleep
@@ -27,6 +28,8 @@ from event_relay.private_runtime import private_runtime
 from event_relay.signed_oauth import AuthPlaneTokenVerifier
 from event_relay.scoped_bearer import EVENT_NAMES, ScopedBearer, grant_set
 from event_relay.source_ha import HAEventAllowlist, HomeAssistantSource
+from event_relay.source_webhook import WebhookSource
+from event_relay.supervisor_discovery import discovery_uuid
 from event_relay.sources import Feed, SourceRegistry
 from event_relay.transport_ha import SUPERVISOR_HA_WS, open_ha_subscription, validate_ha_url
 
@@ -59,6 +62,61 @@ def configure_logging(level):
 
 class AppConfigError(ValueError):
     """Safe, operator-facing configuration error."""
+
+
+def announce_webhook_source(source):
+    """Publish secret-free discovery for the running local Relay App."""
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        LOG.debug("Supervisor discovery skipped: no Supervisor token is available.")
+        return None
+    host = socket.gethostname()
+    if not re.fullmatch(r"(?:local|core|[0-9a-f]{8})-event-relay", host):
+        LOG.warning("Supervisor discovery skipped: Relay app hostname did not match its expected format.")
+        return None
+    body = json.dumps({"service": "event_relay_forwarder",
+                       "config": {"host": host, "port": 8766, "source": source}},
+                      separators=(",", ":")).encode("ascii")
+    connection = HTTPConnection("supervisor", timeout=2)
+    try:
+        connection.request("POST", "/discovery", body=body,
+                           headers={"Authorization": "Bearer " + token,
+                                    "Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            if not 200 <= response.status < 300:
+                LOG.warning("Supervisor discovery request failed: status=%d", response.status)
+                return None
+            data = json.loads(response.read(4096))
+    except (OSError, HTTPException, ValueError, TypeError):
+        LOG.warning("Supervisor discovery request failed; local manual setup remains available.")
+        return None
+    finally:
+        connection.close()
+    try:
+        identity = discovery_uuid(data)
+    except ValueError:
+        LOG.warning("Supervisor discovery response was invalid; local manual setup remains available.")
+        return None
+    LOG.info("Supervisor discovery announced the local Event Relay Forwarder source.")
+    return identity
+
+
+def withdraw_webhook_discovery(identity):
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token or type(identity) is not str or not re.fullmatch(r"[0-9a-f]{32}", identity):
+        return
+    connection = HTTPConnection("supervisor", timeout=2)
+    try:
+        connection.request("DELETE", "/discovery/" + identity,
+                           headers={"Authorization": "Bearer " + token})
+        with connection.getresponse() as response:
+            response.read(1024)
+            if not 200 <= response.status < 300:
+                LOG.debug("Supervisor discovery withdrawal failed: status=%d", response.status)
+    except (OSError, HTTPException):
+        LOG.debug("Supervisor discovery withdrawal failed.")
+    finally:
+        connection.close()
 
 
 def checked_grant(entry, location):
@@ -189,7 +247,8 @@ def credential_bytes(entry, inline, reference, maximum):
 
 
 def structured_settings(config):
-    for group in ("credentials", "bearer_grants", "oauth_grants", "oauth_users", "oauth_clients", "inputs"):
+    for group in ("credentials", "bearer_grants", "oauth_grants", "oauth_users", "oauth_clients",
+                  "webhook_inputs", "inputs"):
         if len(config[group]) > 16 or any(type(entry) is not dict for entry in config[group]):
             raise ValueError("invalid or oversized structured app settings")
     names = set()
@@ -243,6 +302,21 @@ def structured_settings(config):
         raise AppConfigError(str(exc)) from None
     if config["oauth_clients"] and (config["auth_mode"] != "oauth" or not config["authplane"]):
         raise AppConfigError("OAuth clients: select OAuth and Run private AuthPlane before managing clients.")
+    webhook_inputs = config["webhook_inputs"]
+    if webhook_inputs:
+        if (len(webhook_inputs) != 1 or config["auth_mode"] not in ("oauth", "scoped_bearer")):
+            raise AppConfigError("Signed forwarder input: configure one source and enable OAuth or scoped Bearer authentication.")
+        source_entry = webhook_inputs[0]
+        if (source_entry.keys() - {"name", "owner", "events", "secret", "secret_file"}
+                or type(source_entry.get("name")) is not str or not NAME.fullmatch(source_entry["name"])
+                or type(source_entry.get("owner")) is not str or not valid_owner(source_entry["owner"])
+                or source_entry["owner"] == "synthetic"
+                or type(source_entry.get("events")) is not list
+                or not 1 <= len(source_entry["events"]) <= 16
+                or any(type(event) is not str or not NAME.fullmatch(event) for event in source_entry["events"])
+                or len(set(source_entry["events"])) != len(source_entry["events"])):
+            raise AppConfigError("Signed forwarder input: check the unique source name, owner and exact event types.")
+        selected_credential(source_entry, "secret", "secret_file", "Signed forwarder shared key")
     inputs = config["inputs"]
     if inputs:
         if len(inputs) != 1 or any(config[key] for key in (
@@ -326,7 +400,7 @@ def options():
              "owner": "", "tunnel_id": "", "ha_events_enabled": False, "ha_allowed_events": [],
              "ha_websocket_url": "", "ha_callback_url": "", "bearer_sources": [], "bearer_events": [],
              "credentials": [], "bearer_grants": [], "oauth_grants": [], "oauth_users": [],
-             "oauth_clients": [], "inputs": []}
+             "oauth_clients": [], "webhook_inputs": [], "inputs": []}
     modes.update(dict.fromkeys(CREDENTIALS.values(), ""))
     if type(data) is not dict or data.keys() - modes.keys():
         raise AppConfigError("options contain an unknown setting or are not a mapping.")
@@ -972,6 +1046,24 @@ def run():
             raise AppConfigError("Event input modules: the selected owner needs a grant for this source and relay.source.v1.")
 
         feed = bind_source = accept = None
+        registry = None
+        webhook_sources = {}
+        if ha_active or config["webhook_inputs"]:
+            registry = SourceRegistry(DATA / "relay-state" / "relay.sqlite")
+            cleanup.callback(registry.close)
+        for entry in config["webhook_inputs"]:
+            source = entry["name"]
+            owner = subjects.get(entry["owner"], entry["owner"]) if isinstance(oauth, OAuthResource) else entry["owner"]
+            if not oauth or not oauth.allows(owner, "relay.source.v1", source):
+                raise AppConfigError(
+                    "Signed forwarder input: its owner needs relay.source.v1 access for this source."
+                )
+            key = credential_bytes(entry, "secret", "secret_file", 64)
+            adapter = WebhookSource(key, set(entry["events"]))
+            registry.register(owner, source, adapter)
+            webhook_sources[source] = (registry, adapter, owner)
+            LOG.debug("Registered the signed forwarder source: source=%s event_types=%d",
+                      source, len(entry["events"]))
         if ha_active:
             settings = {"websocket": config["ha_websocket_url"], "callback": config["ha_callback_url"]}
             if not settings["callback"] and not input_config:
@@ -982,8 +1074,6 @@ def run():
             owner = config["owner"]
             token = (credential_bytes(input_config, "token", "token_file", 1024) if input_config else
                      secret(config, "ha-source-token", minimum=1, maximum=1024)).decode("ascii")
-            registry = SourceRegistry(DATA / "relay-state" / "relay.sqlite")
-            cleanup.callback(registry.close)
             registry.register(owner, source_name, HomeAssistantSource(allowlist=allowed))
             feed = Feed(lambda: open_ha_subscription(
                 settings["websocket"] or SUPERVISOR_HA_WS, token,
@@ -1003,9 +1093,13 @@ def run():
         with private_runtime(DATA / "relay-state" / "relay.sqlite", bearer, secrets.token_bytes(32),
                              oauth=oauth, port=RELAY_PORT,
                              approved_callback=approved_callback, approved_callbacks=approved_callbacks,
-                             bind_source=bind_source) as (server, _):
-            if config["edge_oauth"] or config["edge_mcp"]:
+                             bind_source=bind_source, webhook_sources=webhook_sources) as (server, _):
+            if config["edge_oauth"] or config["edge_mcp"] or webhook_sources:
                 start_edge(cleanup, config)
+            if webhook_sources:
+                identity = announce_webhook_source(next(iter(webhook_sources)))
+                if identity is not None:
+                    cleanup.callback(withdraw_webhook_discovery, identity)
             if config["tunnel"]:
                 LOG.debug("Starting the configured Secure MCP Tunnel on loopback.")
                 env = {"PATH": os.defpath, "HOME": str(DATA), "MCP_SERVER_URL": "http://127.0.0.1:8765/mcp",

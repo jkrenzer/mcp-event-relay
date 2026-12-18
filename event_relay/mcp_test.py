@@ -405,7 +405,9 @@ class EventEndpoint:
                 self.db.execute("INSERT INTO delivered VALUES (?,?)", (sid, event_id))
 
 
-def handler_for(endpoint):
+def handler_for(endpoint, webhook_sources=None):
+    webhook_sources = {} if webhook_sources is None else dict(webhook_sources)
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(2)
@@ -423,7 +425,8 @@ def handler_for(endpoint):
                     path = ""
                 metadata_path = endpoint.oauth.metadata_path if endpoint.oauth is not None else None
                 route = "mcp" if path == "/mcp" else (
-                    "resource_metadata" if metadata_path is not None and path == metadata_path else "other"
+                    "resource_metadata" if metadata_path is not None and path == metadata_path else
+                    "webhook" if path in {"/webhooks/" + name for name in webhook_sources} else "other"
                 )
                 LOG.debug("[MCP] incoming HTTP request method=%s route=%s",
                           _http_method(self.command), route)
@@ -451,6 +454,19 @@ def handler_for(endpoint):
             self.respond(405 if self.path == "/mcp" else 404)
 
         def do_POST(self):
+            source = next((name for name in webhook_sources if self.path == "/webhooks/" + name), None)
+            if source is not None:
+                from .webhook_ingress import process_webhook_request
+
+                registry, adapter, owner = webhook_sources[source]
+                status = process_webhook_request(
+                    registry, adapter, owner=owner, source=source,
+                    deliver=lambda event: endpoint.receive_source(owner, event),
+                    path=self.path, headers=self.headers, read=self.rfile.read,
+                )
+                LOG.debug("[Source] webhook request completed: source=%s status=%s",
+                          _safe_log_atom(source), status)
+                return self.respond(status)
             if self.path != "/mcp":
                 return self.reject_http(404, "endpoint_path")
             request_started = monotonic()

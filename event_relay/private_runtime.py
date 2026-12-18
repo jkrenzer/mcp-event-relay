@@ -129,7 +129,8 @@ def send_https(host, address, target, body, headers, *, deadline, max_response):
 
 @contextmanager
 def private_runtime(path, bearer, producer_token, *, oauth=None, approved_callback=None, port=0,
-                   bind_source=None, approved_callbacks=(), callback_resolver=None, callback_sender=None):
+                   bind_source=None, approved_callbacks=(), callback_resolver=None, callback_sender=None,
+                   webhook_sources=None):
     """Own state and serve one request at a time on the caller's thread.
 
     Call server.handle_request() and relay.tick() on that same thread.
@@ -147,7 +148,7 @@ def private_runtime(path, bearer, producer_token, *, oauth=None, approved_callba
         if bind_source is not None:
             bind_source(endpoint)
         relay = Relay(producer_token, endpoint)
-        with HTTPServer(("127.0.0.1", port), handler_for(endpoint)) as server:
+        with HTTPServer(("127.0.0.1", port), handler_for(endpoint, webhook_sources)) as server:
             server.timeout = 0.25
             yield server, relay
     finally:

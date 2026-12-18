@@ -156,6 +156,39 @@ class SourceTests(unittest.TestCase):
         }})
         self.assertNotIn("subscription_context", values[0])
 
+    def test_signed_webhook_replay_window_is_retained_and_capacity_fails_closed(self):
+        key = b"r" * 32
+        now = [100]
+        adapter = WebhookSource(key, {"work.finished"}, clock=lambda: now[0])
+        registry = SourceRegistry(max_webhook_replay=1)
+        self.addCleanup(registry.close)
+        registry.register("owner", "webhook", adapter)
+        values = []
+
+        def signed(body, message_id, timestamp):
+            digest = hmac.digest(key, f"{message_id}.{timestamp}.".encode() + body, "sha256")
+            return {"message_id": message_id, "timestamp": str(timestamp),
+                    "signature": "v1," + base64.b64encode(digest).decode()}
+
+        first = wire({"type": "work.finished", "timestamp": NOW, "payload": {"state": "one"}})
+        second = wire({"type": "work.finished", "timestamp": NOW, "payload": {"state": "two"}})
+        self.assertEqual(adapter.ingest_webhook(registry, "owner", "webhook", first, values.append,
+                                                **signed(first, "receipt-one", 100)), 202)
+        self.assertEqual(adapter.ingest_webhook(registry, "owner", "webhook", first, values.append,
+                                                **signed(first, "receipt-one", 100)), 200)
+        with self.assertRaises(Rejected) as full:
+            adapter.ingest_webhook(registry, "owner", "webhook", second, values.append,
+                                   **signed(second, "receipt-two", 100))
+        self.assertEqual(full.exception.status, 503)
+        now[0] = 161
+        with self.assertRaises(Rejected) as expired:
+            adapter.ingest_webhook(registry, "owner", "webhook", first, values.append,
+                                   **signed(first, "receipt-one", 100))
+        self.assertEqual(expired.exception.status, 401)
+        self.assertEqual(adapter.ingest_webhook(registry, "owner", "webhook", second, values.append,
+                                                **signed(second, "receipt-two", 161)), 202)
+        self.assertEqual(len(values), 2)
+
     def test_ha_and_mqtt_filters_and_reconnect(self):
         registry = SourceRegistry()
         self.addCleanup(registry.close)

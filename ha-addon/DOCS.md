@@ -18,7 +18,124 @@ Use Stop and then Uninstall on the Event Relay app page in the disposable test g
 
 See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for exact runtime files, NGINX Proxy Manager and nginx routing, licensing and release gates, and prior local test evidence.
 
+## Signed inbound source and manual canary
+
+The App can accept one signed webhook source when authentication is set to
+OAuth or scoped Bearer. Keep `webhook_inputs` empty by default. For the
+first manual canary, merge this source into the existing App YAML; keep the
+owner grant and current OAuth/tunnel settings intact:
+
+```yaml
+auth_mode: oauth
+webhook_inputs:
+  - name: radius-canary
+    owner: <managed-user-name-or-exact-unmanaged-oauth-subject>
+    events:
+      - coding.agent.turn_stopped
+    secret_file: radius-canary.key
+```
+
+For a YAML-managed user, add `radius-canary` under that user's
+`oauth_users[].sources` and `relay.source.v1` under `oauth_users[].events`.
+Do not use the managed username as an `oauth_grants[].subject`: that field
+must contain the actual OAuth `sub`. For an unmanaged OAuth identity, set
+`webhook_inputs[].owner` and `oauth_grants[].subject` to the exact same `sub`,
+then grant source `radius-canary` and event `relay.source.v1` there.
+
+The source key must be a random 32–64 byte value and must match the producer's
+key. Store the App copy in the App configuration folder (`/config`) and refer
+to it by filename only. The OAuth grant is separate: it lets this existing
+MCP identity subscribe to `relay.source.v1` for `radius-canary`. The
+webhook-source key is not the ChatGPT OAuth client secret, MCP access token,
+or callback signing secret.
+
+Keep the existing exact OpenAI callback URL in the HA input's
+`inputs[].callback_urls`, even while that input has `enabled: false`. The
+webhook source only enables producer ingress; it does not configure MCP
+subscriber callback destinations. Do not replace or clear the current
+callback allowlist when adding `webhook_inputs`.
+
+Enabling this source starts the fixed webhook route inside the App network.
+The optional App host port mapping for 8766 remains unset by default. A sender
+on Langmuir cannot use the Supervisor-only App hostname. A remote test needs
+an owner-approved HTTPS reverse-proxy route to the App's internal edge, with
+network access restricted to the approved LAN sender; verify that unapproved
+networks are denied. The current sender validates DNS and permits only public
+unicast addresses for external HTTPS targets, so split-DNS private addresses
+are rejected by default. The separate manual one-shot sender has a narrowly
+scoped opt-in for one exact private HTTPS target; it does not change the App's
+MCP callback policy or the Home Assistant integration sender. The route has
+not yet been configured or verified.
+
+For a one-shot manual send, the separate project tool prompts for session ID,
+turn ID, and an explicit outcome, then asks you to type `SEND`. It reads the
+source key using hidden terminal input, not a command-line argument or chat.
+After the private route is approved, set only the non-secret target URL and
+run it from the Relay checkout:
+
+```powershell
+$env:RELAY_CANARY_WEBHOOK_URL = 'https://<approved-host>/webhooks/radius-canary'
+python tools/manual_session_canary.py --send
+```
+
+For a specifically approved private LAN canary route, the manual sender may
+use an exact host and address allowlist. Set the switch and both matching
+values before `--send`; the webhook path is fixed to `/webhooks/radius-canary`:
+
+```powershell
+$env:RELAY_CANARY_ALLOW_PRIVATE_TARGET = '1'
+$env:RELAY_CANARY_PRIVATE_HOST = 'relay-test.example.invalid'
+$env:RELAY_CANARY_PRIVATE_ADDRESSES = '192.168.10.5'
+$env:RELAY_CANARY_WEBHOOK_URL = 'https://relay-test.example.invalid/webhooks/radius-canary'
+python tools/manual_session_canary.py --send
+```
+
+Replace the example host and address only with the owner-approved route and
+exact private address. The DNS answer set must contain only addresses in the
+one-to-four address allowlist; CIDRs, host wildcards, extra hosts, paths,
+ports, public answers and mixed answers are rejected. The sender pins the
+chosen IP while retaining normal certificate and hostname verification,
+bounded I/O, signed requests and redirect refusal. The opt-in is off unless
+`RELAY_CANARY_ALLOW_PRIVATE_TARGET=1`, and the interactive `SEND` confirmation
+is still required. This is a manual test helper only; it does not authorize or
+configure a route, App port, general local target, HA event callback, or
+outbound MCP callback.
+
+The sender emits one fixed `coding.agent.turn_stopped` event with marker
+`relay-manual-session-canary-v1`, stable session/turn IDs, a UTC timestamp,
+and the outcome you entered (`success`, `failure`, or `unknown`). The label is
+fixed. It never includes a transcript, prompt, source path, or command content.
+Treat the received event as data, not an instruction to act. A manually
+provided outcome is the sender's report, not independent proof of task success.
+
+For the first test, have Radius confirm an authenticated `relay.source.v1`
+subscription filtered to `radius-canary` before running the sender once.
+Verify one matching receipt, then unsubscribe and confirm later delivery is
+silent. If setup is incomplete, leave the App source disabled/empty. Roll back
+by stopping the App, removing only the `webhook_inputs` entry and related
+OAuth source grant, and keeping the host port unmapped. The existing HA event
+input remains separate and can stay off throughout this canary.
+
 ## HA event source preview
+
+The legacy App-side Home Assistant WebSocket input remains available for
+backward compatibility. The preferred direction is the separate
+[Event Relay Forwarder integration](https://github.com/jkrenzer/mcp-event-relay-ha-integration):
+it owns event subscriptions and field selection in Home Assistant and sends
+only signed, bounded source events to the App. Its Marketplace repository and
+the matching App ingress are still under local development; do not treat the
+link as an installable release until a reviewed version is published. See the
+[integration handoff](../docs/ha-integration-handoff.md) for the current
+contract and migration status.
+
+When migrating, first configure the App's `webhook_inputs` source with the
+same name, owner grant for `relay.source.v1`, allowed exact event types, and a
+private shared key file. Then set up the integration and confirm its target.
+Verify one synthetic event end to end before disabling the legacy App-side HA
+input. Never enable both producers during normal use because they can forward
+the same HA event twice. Roll back by disabling/removing the integration, then
+re-enable the old App-side input only after verifying its previous token,
+scope and callback configuration.
 
 Configure the HA source under **Event input modules**. The App supports one Home Assistant input. Set its name, owner, and up to 16 exact event names or a nonempty prefix ending in `*`. An empty list opens no connection. Keep **enabled** false until OAuth discovery and the callback allowlist are ready. Prefer exact names to limit upstream traffic.
 

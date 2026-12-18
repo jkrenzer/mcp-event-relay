@@ -187,6 +187,30 @@ class AuthPlaneBootstrapTests(unittest.TestCase):
         parsed = relay_run.options()
         self.assertEqual(parsed["inputs"][0]["callback_urls"], options["inputs"][0]["callback_urls"])
 
+    def test_one_scoped_signed_webhook_source_is_accepted_by_app_options(self):
+        options = {
+            "auth_mode": "scoped_bearer",
+            "owner": "radius-owner",
+            "relay_bearer": "b" * 40,
+            "bearer_sources": ["radius-canary"],
+            "bearer_events": ["relay.source.v1"],
+            "webhook_inputs": [{
+                "name": "radius-canary",
+                "owner": "radius-owner",
+                "events": ["coding.agent.turn_stopped"],
+                "secret": "s" * 32,
+            }],
+        }
+        (self.data_dir / "options.json").write_text(json.dumps(options), encoding="utf-8")
+        parsed = relay_run.options()
+        self.assertEqual(parsed["webhook_inputs"], options["webhook_inputs"])
+        self.assertEqual(parsed["bearer_sources"], ["radius-canary"])
+
+        too_many = options | {"webhook_inputs": options["webhook_inputs"] * 2}
+        (self.data_dir / "options.json").write_text(json.dumps(too_many), encoding="utf-8")
+        with self.assertRaisesRegex(relay_run.AppConfigError, "configure one source"):
+            relay_run.options()
+
     def test_existing_single_callback_option_remains_accepted(self):
         legacy = {"name": "homeassistant", "kind": "homeassistant-event", "enabled": False,
                   "websocket_url": "ws://homeassistant:8123/api/websocket",

@@ -1,5 +1,290 @@
 # Relay synthetic MCP profile
 
+## Home Assistant event-forwarder integration checkpoint
+
+The new custom integration and the existing Relay HA event input remain two
+supported development paths. Event-type selection and per-event field
+projection belong to the integration; Relay still enforces source credentials,
+owner/event grants, bounds, replay handling and subscriber delivery. Keep the
+legacy input available until a migration is tested.
+
+Local verification on Python 3.15.0b3 passed 16 focused forwarder/export
+tests and 116 tests through `python check.py`. The synthetic forwarder test
+projects one allowlisted HA-shaped event through the signed source route to a
+mock subscriber once, verifies selected payload fields, suppresses a duplicate,
+then confirms a later event produces no wake after unsubscribe. The test uses
+an in-memory HTTP handler and injected callback; it does not verify HA Core,
+Supervisor discovery on an installed App, a real socket, or live callbacks.
+The separate signed `session.finished` fixture checks exact source/session
+binding, minimal completion data, replay/conflict behavior and a single mock
+receipt. Treat `agentStop`-style hooks as turn termination only, never proof of
+success; no hosted ChatGPT session-finished callback is assumed.
+
+See [the durable integration handoff](docs/ha-integration-handoff.md) for the
+ingress contract, release/export boundary, exact commands, migration and
+rollback. The current allowlisted review ZIP is
+`outputs/event-relay-forwarder-review.zip` (SHA-256
+`032321e1b0aa832827aa7fb377152a2dc8b1780be5ab959f5cd64bf1de187de5`). It is
+local only and has not been installed, committed, pushed, or published. The
+App package validator remains blocked: PyYAML is absent from both this host
+Python and the existing project devcontainer Python environment. No parser
+dependency was installed or downloaded.
+
+## Codex Stop webhook canary preparation
+
+The current local App manifest is being prepared as patch candidate **0.2.2**
+from the 0.2.1 baseline. It is an uncommitted source candidate, not an
+installable repository release; package validation and an ARM64 candidate
+build remain pending. The installed 0.2.1 App lacks the inbound route.
+
+The current dedicated Relay MCP status tool returned `Event Relay is ready.`
+It exposes only read-only status in this session; it does not verify the live
+source route or provide events/subscribe. Radius must separately confirm a
+source-filtered subscription before any producer call. Secure MCP Tunnel
+carries OpenAI-product MCP requests to the private server; it is not a
+general producer-to-Relay webhook route ([official tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)).
+A separate approved private network route from the Langmuir Codex runtime to
+the exact Relay webhook endpoint is still missing; do not substitute a public
+host route or tunnel-configuration guess.
+
+The project-local sender is `tools/codex_stop_canary.py`. It is not
+registered in any `.codex/hooks.json` or active Codex configuration and sends
+nothing unless `RELAY_CODEX_STOP_CANARY_ENABLED=1`. At invocation, it accepts
+only a Codex `Stop` input with bounded `session_id` and `turn_id`, ignores
+transcript path, working directory, model, and assistant text, and sends a
+fixed `coding.agent.turn_stopped` source event with marker
+`relay-stop-canary-v1` and `outcome: unknown`. The Codex Stop event means the
+turn ended; it does not establish success. Official Codex docs distinguish
+turn `Stop` from main-thread `SessionEnd` and list the available Stop fields:
+[Codex hooks](https://learn.chatgpt.com/docs/hooks#stop).
+
+When a separate private producer route is approved and configured, Relay
+should have one source entry equivalent to the following (place the signing
+key in an owner-protected file, not inline):
+
+```yaml
+webhook_inputs:
+  - name: radius-canary
+    owner: <dedicated-owner>
+    events:
+      - coding.agent.turn_stopped
+    secret_file: codex-stop-canary
+```
+
+The dedicated identity needs only `relay.source.v1` for source
+`radius-canary`. Radius should subscribe to MCP event `relay.source.v1` with
+`arguments.source` equal to `radius-canary`, a finite TTL, and the agreed
+marker `relay-stop-canary-v1`. The callback destination and signing secret
+must be approved and provisioned independently; the webhook source key is
+not the MCP Bearer/OAuth credential or the callback signing secret.
+
+For an OAuth App configuration, add exactly one `webhook_inputs` source named
+`radius-canary`, allow only `coding.agent.turn_stopped`, and grant the same
+existing OAuth owner `relay.source.v1` for that source. Keep its independent
+source key in a private file under `/config`; do not put the key in this
+runbook. App options reject multiple webhook registrations in this candidate.
+Keep the HA event input and the host mapping for port 8766 off unless they are
+separately needed and reviewed.
+
+The original synthetic verification uses in-memory handlers and a temporary
+synthetic source-key file. It never uses the live MCP tool, DNS, a real socket,
+a tunnel, or a Codex hook registration:
+
+```powershell
+python -m unittest tests.test_codex_stop_canary -v
+docker compose -p event-relay-stop-fixture -f compose.relay-canary.yaml -f compose.relay-stop-fixture.yaml --profile stop-hook-fixture config --quiet
+docker compose -p event-relay-stop-fixture -f compose.relay-canary.yaml -f compose.relay-stop-fixture.yaml --profile stop-hook-fixture run --rm --build codex-stop-fixture
+```
+
+The receiver test checks one matching event, exact minimal identifiers and
+marker, duplicate suppression, signed delivery, unsubscribe, and silence
+after unsubscribe. The test-only sender is injected; the container uses
+`network_mode: none`. Compose configuration validation passed, and the Linux
+container run passed 4/4 tests with exit code 0. Cleanup verification found no
+remaining fixture container; its locally built test image remains cached for
+reruns. The live webhook route, a ChatGPT wake, and actual Codex hook runtime
+compatibility are not proven by this fixture.
+
+An additional loopback-only test exercises the current Relay HTTP runtime and
+the synthetic OAuth subscription path over an actual `127.0.0.1` socket:
+
+```powershell
+python -m unittest discover -s tests -p test_codex_stop_webhook_tcp.py -v
+```
+
+It passed 1/1 on Python 3.15.0b3. The test verifies OAuth denial/acceptance,
+authenticated event discovery and subscription, the signed callback challenge,
+source-signature rejection, one minimal Codex Stop wake, duplicate suppression,
+conflicting replay rejection, and unsubscribe silence. The DNS result and
+callback sender are injected test doubles, and the producer uses an injected
+loopback sender; no external DNS, callback, ChatGPT connection, live Codex
+hook, or installed Home Assistant App was used. This confirms the local
+runtime path only; the installed App 0.2.1 still lacks the inbound route and
+the private Langmuir-to-Relay producer path remains unverified.
+
+The one-shot manual sender was added as a separate testable utility. Run its
+local payload/signing checks with:
+
+```powershell
+python -m unittest discover -s tests -p test_manual_session_canary.py -v
+```
+
+The utility tests previously passed 3/3, and App option tests passed 14/14, including
+acceptance of one scoped `radius-canary` registration and rejection of two.
+The 26-module App source mirror check passed, and `python check.py` passed
+121/121 on Python 3.15.0b3. The cached ARM64 App image is version 0.2.0 and
+does not validate this 0.2.2 source candidate. No candidate ARM64 build was
+run; the pinned ARM64 artifacts are absent from this checkout.
+
+The manual one-shot tool `tools/manual_session_canary.py` is the primary
+producer test; it does not install or activate a Codex hook. It requires the
+exact `/webhooks/radius-canary` URL in `RELAY_CANARY_WEBHOOK_URL`, an
+interactive `SEND` confirmation, and hidden entry of the shared source key.
+Public-only HTTPS validation remains the default. An explicit
+`RELAY_CANARY_ALLOW_PRIVATE_TARGET=1` opt-in applies only to this manual helper
+and requires one exact lowercase hostname plus one to four exact RFC1918/ULA
+addresses. Every DNS answer must match that allowlist; the chosen IP is pinned
+while normal TLS certificate/hostname verification, bounded I/O, signatures
+and redirect refusal remain enabled. This does not change the HA integration
+sender, App MCP callback rules, or their default private-address rejection.
+The helper has not sent a live event.
+
+The App edge listens on port 8766 only inside its container network when a
+webhook source is configured; the Supervisor host mapping stays null by
+default. Langmuir cannot route to a Supervisor-only hostname. A separate HTTPS
+reverse-proxy route would need owner approval and a verified LAN-only access
+rule. Either use a trusted HTTPS route with the default public-unicast check,
+or explicitly configure the manual-only private target switch, exact host and
+exact address allowlist after approving the LAN route. The proxy/firewall must
+still deny unapproved networks. No NGINX, firewall, DNS, Supervisor port, or
+tunnel setting has been changed. The existing test tunnel carries MCP
+requests toward Radius; it does not provide producer-to-App webhook ingress.
+
+### Follow-up local verification (2026-12-18)
+
+The focused `test_codex_stop_webhook_tcp.py` passed on the host after using the
+normal scoped permission path for its `127.0.0.1` socket. The new
+`test_manual_webhook_tcp.py` also passed on the host and tests the actual
+manual sender, rather than a Stop hook: authenticated event discovery and
+subscribe, signed verification, one signed manual event over loopback,
+duplicate suppression, unsubscribe, and silence afterward. Both focused
+tests passed inside the cached `event-relay-ha-local:0.2.0-arm64-smoke` image
+with `--platform linux/arm64` and `--network none`. A full checkout-source
+regression run in that same isolated Python 3.14.11 ARM64 runtime passed
+**127/127** after the canary-private-target tests were added. For this
+run, the checkout was mounted read-only and copied into container-only `/tmp`
+so export tests could write there; `outputs/`, `tmp/`, `.git/`, `.venv/`,
+`.serena/`, and staged binaries were excluded. The container was removed
+automatically. This verifies the current source tests under an ARM64 Python
+runtime; the cached image itself is still App 0.2.0 and is not a build or
+startup verification of the uncommitted 0.2.2 App candidate.
+
+The repeat host `python check.py` run was not clean: Windows aborted one later
+loopback response with `WinError 10053`. The corresponding focused test passed
+on the host with scoped localhost permission and the complete suite passed in
+the isolated Linux container, so record the host rerun as an environment
+failure rather than a code pass. `ha-addon/validate-package.py` remains
+unverified because PyYAML is not installed or cached here. No candidate App
+build, Giebelrain install, private producer route, or live webhook send has
+been performed.
+
+The manual utility tests now pass 8/8, including default-off behavior,
+private-answer allowlist matching, address pinning, strict TLS context and
+hostname wiring, redirect refusal, bounded responses, and mismatched target
+rejection. TLS setup is verified with a mocked context; an actual private TLS
+handshake and certificate fixture have not been run. Run the tests on any
+workstation without a network permission requirement:
+
+```powershell
+python -m unittest discover -s tests -p test_manual_webhook_tcp.py -v
+```
+
+The separate `test_manual_webhook_tcp.py` injects the producer's network
+sender and the receiver's callback transport; only the Relay HTTP listener
+uses a real loopback socket. It does not resolve a public address, cross a
+private LAN route, contact ChatGPT, or send an event outside the fixture. The
+opt-in private transport tests use synthetic DNS answers and mocked
+sockets/TLS/HTTP responses; no actual private network connection was opened.
+
+Before a live canary, Radius must confirm the subscription and marker. The
+owner must provide the exact private producer-to-Relay route, verify the
+receiving App's source/owner/grant/key configuration, and place the sender
+key at an external protected file path. Then install only a disabled test
+snippet in a disposable Codex project, review/trust that exact project hook,
+run one explicitly synthetic turn, verify exactly one wake, unsubscribe, and
+remove the hook and temporary secret/state. Never enable it globally or in
+the active Relay project. Do not interpret the event as task success.
+
+For the first live Radius wake, the smallest next gate remains a separately
+authorized one-event signed webhook canary through the existing private Relay
+connection. Verify its source match, minimal payload, one callback receipt,
+unsubscribe and post-unsubscribe silence independently; do not enable HA
+event listening or activate a producer hook as part of this local checkpoint.
+
+## Post-first-wake milestone: reusable inbound webhook module
+
+This is the next implementation milestone after the first Radius wake proof;
+it must not delay that proof. Radius verified that the installed HA App 0.2.1
+does not contain the inbound webhook route. The existing private tunnel remains
+usable for product-originated MCP requests to Radius, but this does not verify
+a producer-side private path from Langmuir to a Relay webhook receiver. Treat
+these as two separate gates: (1) ship/test an App runtime that can receive the
+source request, and (2) establish an approved private route from the producer.
+
+Implement one reusable inbound-webhook configuration in the HA App UI and
+standalone YAML with identical validation and runtime semantics. Keep the
+existing `webhook_inputs` registration shape compatible until migration is
+tested. The module should support bounded path templates with named captures
+(for example a fixed route with a `session_id` segment), deterministic route
+selection, and rejection of ambiguous or overlapping matches. Captures may
+only populate explicitly configured fields. Add a per-source allowlisted
+payload projection; never forward an arbitrary request body. Keep inbound
+route patterns separate from outbound callback allowlists. Require an
+independent signing key per source, validate signatures over the raw bounded
+body, enforce timestamp/replay/idempotency and rate limits, and preserve
+existing owner/source/event authorization. Keep defaults disabled. Continue
+the HA custom integration and existing App-side HA event input as separate
+supported streams; do not merge or remove either as part of this milestone.
+
+### Local package gates before an App test candidate
+
+1. Validate that HA App `options` and `schema` expose the same inbound-source
+   fields with safe disabled defaults, descriptions, translations, and parity
+   with the standalone YAML loader. Exercise both entry points against the
+   same shared parser and require the same accepted/rejected result.
+2. Unit-test exact and named-capture path matching, deterministic ordering,
+   duplicate/overlap rejection, encoded separators and traversal, unexpected
+   methods, invalid capture types/lengths, and capture-to-payload projection.
+3. Test per-source HMAC success/failure, body-size and header bounds, stale
+   timestamp, same-ID replay, conflicting-ID replay, capacity behavior,
+   retryable delivery failure, and owner/source/event denial before dispatch.
+4. Run the package validator, source-mirror check, translation/schema checks,
+   full regression suite, and both amd64 and ARM64 package builds/smokes through
+   the intended App entry point. Keep test state and credentials synthetic;
+   no published ports, `host_network`, tunnel, or external callback in these
+   package tests.
+5. Before calling the route LAN-ready, test one exact receiver address from
+   the named producer host over an isolated LAN-only path. Confirm the route
+   cannot be reached from an unapproved network, requires the per-source
+   signature, and delivers only the selected source and projected fields.
+   Verify denial and rollback; do not add a public listener or weaken existing
+   DNS/callback checks to make the test pass.
+
+### Separate Langmuir canary if the installed App route is unavailable
+
+Use a distinct disposable Relay candidate on Langmuir, with private test-only
+state and a private container network between the test Codex producer and the
+candidate receiver. Radius would need to approve a separate test MCP
+connection/subscription and marker; if a tunnel is required, use a separately
+authorized tunnel identity/key and connection rather than repointing the
+existing HA OAuth plugin. Keep the producer hook disabled outside that
+disposable test project. The producer-to-receiver URL must be reachable over
+that private network and pass the existing route/address policy; no host port
+or public ingress is implied. If those exact private-route and separate
+connection prerequisites are unavailable, stop at the synthetic fixture and
+report the missing input rather than adding an exposure or changing the live
+App.
+
 ## OAuth and source adapter development
 
 Run the offline suite with `.\.venv\Scripts\python.exe check.py`.
