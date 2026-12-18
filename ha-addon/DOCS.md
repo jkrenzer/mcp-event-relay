@@ -20,7 +20,7 @@ See the repository's [Relay runbook](../RELAY-TEST-RUNBOOK.md) for exact runtime
 
 ## Signed inbound source and manual canary
 
-The App can accept one signed webhook source when authentication is set to
+The App accepts multiple explicitly configured signed webhook sources when authentication is set to
 OAuth or scoped Bearer. Keep `webhook_inputs` empty by default. For the
 first manual canary, merge this source into the existing App YAML; keep the
 owner grant and current OAuth/tunnel settings intact:
@@ -42,36 +42,24 @@ Do not use the managed username as an `oauth_grants[].subject`: that field
 must contain the actual OAuth `sub`. For an unmanaged OAuth identity, set
 `webhook_inputs[].owner` and `oauth_grants[].subject` to the exact same `sub`,
 then grant source `radius-canary` and event `relay.source.v1` there.
-For the Home Assistant Forwarder integration, create a separate source entry
-with event type `ha.event`, its own signing key and owner grant, and set
-`discover_for_ha: true`. That flag advertises only the secret-free local route
-to the integration. Manual producers such as `radius-canary` should leave it
-false. Different producers must use distinct source names and signing keys.
+### Prepare a Home Assistant Forwarder source
 
-The Forwarder source key must be a fresh, independent random value of 32–64
-printable ASCII characters and must match the integration's key exactly. Do
-not reuse the legacy HA WebSocket token. Store the App copy in the App
-configuration folder (`/config`) and refer to it by filename only. The OAuth
-grant is separate: it lets this existing
-MCP identity subscribe to `relay.source.v1` for `radius-canary`. The
-webhook-source key is not the ChatGPT OAuth client secret, MCP access token,
-or callback signing secret.
+1. Run Event Relay App 0.2.3 or later with OAuth or scoped Bearer. Append a dedicated source to `webhook_inputs`; keep existing sources and grants.
 
-For a Forwarder source, use `events: [ha.event]` in the App's
-`webhook_inputs` entry and enable `discover_for_ha` only for that source. In
-the Forwarder integration options, select the actual Home Assistant event
-names and the fields to project. The integration wraps each selected event as
-the fixed Relay type `ha.event`; these are separate layers of event selection.
-Keep the legacy App-side HA WebSocket input disabled during migration. Preserve
-the existing exact OpenAI callback allowlist in `inputs[].callback_urls` if
-ChatGPT MCP Events subscriptions use it; this outbound callback allowlist is
-independent of webhook ingress and is still needed while the HA input is off.
+   ```yaml
+   - name: homeassistant-forwarder
+     owner: <managed-user-name-or-exact-authenticated-subject>
+     events: [ha.event]
+     secret_file: homeassistant-forwarder.key
+     discover_for_ha: true
+   ```
 
-Keep the existing exact OpenAI callback URL in the HA input's
-`inputs[].callback_urls`, even while that input has `enabled: false`. The
-webhook source only enables producer ingress; it does not configure MCP
-subscriber callback destinations. Do not replace or clear the current
-callback allowlist when adding `webhook_inputs`.
+2. Generate a fresh random signing key of 32–64 printable ASCII characters without spaces. Store it as `homeassistant-forwarder.key` in the App's configuration folder (`/config` inside the App, not Home Assistant Core's configuration directory). Enter the same key in the Forwarder's password field. Do not reuse a Home Assistant access token, OAuth password, or another source's signing key. Grant the intended subscriber `relay.source.v1` for this source using managed OAuth, an exact OAuth subject, or scoped Bearer as described here. Keep `discover_for_ha` off on unrelated sources; discovery never contains the key.
+3. When replacing the legacy App-side HA WebSocket listener, disable that listener before enabling equivalent Forwarder rules. Preserve the existing outbound callback allowlist (including `inputs[].callback_urls` if that's where it is configured). Direct MCP exposure and webhook ingress are separate: do not publish port 8766 or proxy `/webhooks/` for the local Supervisor installation.
+4. Restart the App. Its local target is `http://<app-hostname>:8766/webhooks/homeassistant-forwarder`. Install or migrate the Forwarder using its [versioned installation guide](https://github.com/jkrenzer/mcp-event-relay-ha-integration/blob/v0.1.0/README.md). If testing the development package before publication, use the [development guide](https://github.com/jkrenzer/mcp-event-relay-ha-integration/blob/development/README.md).
+5. Configure one narrow test rule and subscribe as the authorized identity to `relay.source.v1` for this source. Send a synthetic event and confirm one receipt containing the selected fields. Unsubscribe after testing. The fixed Relay event type is `ha.event`; the original HA event type is in `payload.event_type`. If needed, pause the Forwarder by clearing its rules; keep unrelated sources and callback configuration intact.
+
+### Webhook ingress for other senders
 
 Enabling this source starts the fixed webhook route inside the App network.
 The optional App host port mapping for 8766 remains unset by default. A sender

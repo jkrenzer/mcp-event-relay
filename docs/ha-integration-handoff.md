@@ -5,9 +5,8 @@
 Development source of truth is the existing Event Relay checkout:
 
 - Branch: `relay-app-test`
-- Base commit for this review batch: `2632c24` (App 0.2.2). The reviewed
-  Relay ingress and Forwarder work is recorded in the local commit at the tip
-  of `relay-app-test`; use the branch's current HEAD as the tested source.
+- Relay App 0.2.3 was released from `2d34f8ecbcae17db15bff5b4438f20bfd3df61bb` on `relay-app-test`.
+- The first Forwarder distribution release is [v0.1.0](https://github.com/jkrenzer/mcp-event-relay-ha-integration/releases/tag/v0.1.0) from `6920bc783a8f31e5a23f2923eb3d017c503167d7`.
 - Integration source: `custom_components/event_relay_forwarder/`
 - Integration-only README and HACS metadata source:
   `marketplace/README.md` and `marketplace/hacs.json`
@@ -241,45 +240,11 @@ App, its staged dependencies, credentials, outputs, test fixtures and live HA
 evidence are excluded. Review both the exported tree and `git diff` before any
 transfer to the separate repo.
 
-The separate distribution repository has a README-only `main` and an earlier
-development branch. HACS custom-repository installation follows the
-repository's default branch, so do not claim that a development-only update
-is installable through the normal HACS UI while `main` remains README-only.
-No stable release or Marketplace submission is included in this local test
-batch. Before distribution, verify the remote contents; copy only the verified export; validate the single
-`custom_components/event_relay_forwarder` item, root `hacs.json`, README,
-manifest and license; run HACS validation; create a reviewed versioned release;
-then consider catalog requirements separately. Home Assistant Marketplace
-requires a public repository with root HACS metadata and README, accepts one
-item type per repository, installs one integration from
-`custom_components/<domain>`, and refuses repositories containing HAOS Apps.
-See the [official repository structure rules](https://contributors.home-assistant.io/marketplace/reference/repository-structure/).
+The separate distribution repository retains its README-only default branch. For initial custom-repository setup use an approved regular GitHub release, not a bare development ref, draft or prerelease. The exact HACS 2.0.5 and Core 2026.12.2 Marketplace version-selection methods were checked offline: they select the normal release tag instead of the default branch. The first release tree preserves the verified r6 component files and includes a distribution-side `brand/icon.png`. Preserve the icon when refreshing the distribution tree; the current exporter only exports the listed Python/JSON files and metadata. No extra release ZIP is needed for the standard integration source layout. See the [official repository structure](https://contributors.home-assistant.io/marketplace/reference/repository-structure/).
 
 ## Migration and rollback
 
-Keep the current App-side `inputs` HA WebSocket source intact until the
-integration and App webhook route are released and tested together. For a
-controlled migration: back up the App configuration and state; configure the
-App `webhook_inputs` entry and matching source grant with the legacy HA input
-off. The Forwarder sends the fixed Relay event type `ha.event`; the original HA
-event name remains in the projected payload. Generate a fresh independent
-random signing key containing 32–64 printable ASCII characters and enter the
-same value in the App's `secret` or `secret_file` and the integration's
-password field. Never reuse the legacy HA WebSocket access token as the
-webhook signing key: it authenticates only the legacy Relay-to-HA WebSocket
-connection. Install the integration on a disposable HA instance; confirm
-discovery or manually enter the exact destination; choose a narrow HA event
-and selected fields; verify a signed `202`, authorized subscription visibility
-and one callback; then disable the legacy App-side input before allowing
-normal traffic. During rollback, remove/disable the integration first and only
-restore the legacy input after checking its token and authorization. Never
-leave both producers enabled during steady-state operation.
-
-Uninstalling the integration removes its HA listeners and queue. It does not
-remove App owner grants, source keys, MCP subscriptions, callback allowlists,
-or Relay persistent state; clean those separately only after reviewing exact
-scope and backups. Removing the App Supervisor installation also removes its
-discovery records, but should not be used as an integration cleanup shortcut.
+Use the [App's receiver guide](../ha-addon/DOCS.md#prepare-a-home-assistant-forwarder-source) for the source, grants, private route and callback policy. Use the [versioned Forwarder guide](https://github.com/jkrenzer/mcp-event-relay-ha-integration/blob/v0.1.0/README.md#move-an-existing-manual-installation-to-hacs) for the installation upgrade and rollback. Preserve existing config entries during a file-only upgrade. Keep one entry per target source and test exactly one delivery before enabling operational rules.
 
 ## Feedback requested from the integration maintainer
 
@@ -297,14 +262,6 @@ Before a release, review:
 5. Should this Marketplace repository be wired to the private App branch for
    first testing, or wait for a reviewed App patch release?
 
-## Open gates and next step
+## Live evidence and remaining gates
 
-The current integration-only review archive is
-`outputs/event-relay-forwarder-review-r6.zip`, SHA-256
-`991005e564d41f11252d684cf63888e19c36af7e7571640ad5701f81fb2d507c`.
-The reviewed code and migration guidance have been committed locally to
-`relay-app-test`. The commit was not pushed. Next, obtain maintainer feedback
-on the questions above and resolve the separate distribution repository's
-README-only default-branch/HACS installation gate. HACS installation,
-Supervisor installation, live HA changes, Marketplace publication and catalog
-submission remain unverified and are not part of this handoff.
+The r6 integration-only archive `outputs/event-relay-forwarder-review-r6.zip` (SHA-256 `991005e564d41f11252d684cf63888e19c36af7e7571640ad5701f81fb2d507c`) was manually installed and tested with the 0.2.3 App. Supervisor discovery, a loaded config entry, selected-field forwarding and an authorized MCP receipt succeeded. This does not verify end-user installation or a manual-to-store upgrade. Run both on a disposable instance against the real release before claiming those paths as tested. Catalog submission is a separate decision and is not included.
